@@ -16,7 +16,9 @@
 ########################################################################################################################
 
 from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
 import logging
+import time
 from typing import Dict, List, Optional, Tuple, Union, cast
 
 import ngsolve as ngs
@@ -34,6 +36,17 @@ from ..helpers.error import norm, mean
 """
 Module for the base model class.
 """
+
+
+@dataclass
+class _StepStats:
+    n_solves: int = 0
+    n_factorizations: int = 0
+    t_assembly: float = 0.0
+    t_factor: float = 0.0
+    t_solve: float = 0.0
+    accepted: bool = False
+    convergence: List[Optional[bool]] = field(default_factory=list)
 
 
 class Model(ABC):
@@ -178,6 +191,8 @@ class Model(ABC):
 
         self.linear_tolerance = self.config.get_item(['SOLVER', 'linear_tolerance'], float, quiet=True)
         self.linear_max_iterations = self.config.get_item(['SOLVER', 'linear_max_iterations'], int, quiet=True)
+
+        self._step_stats: Optional[_StepStats] = None
 
         # assume model is linear by default
         self.nonlinear = False
@@ -865,9 +880,19 @@ class Model(ABC):
             iterating between different versions of a linearized weak form.
         """
 
+    def _assemble_forms(self, a: BilinearForm, L: LinearForm) -> None:
+        """Assemble one system form pair and record its cost during a measured step."""
+        stats = self._step_stats
+        if stats is not None:
+            start = time.perf_counter()
+        a.Assemble()
+        L.Assemble()
+        if stats is not None:
+            stats.t_assembly += time.perf_counter() - start
+
     @abstractmethod
     def solve_single_step(self, a_lst: List[BilinearForm], L_lst: List[LinearForm],
-                         precond_lst: List[Preconditioner], gfu: GridFunction, time_step: int = 0) -> None:
+                         precond_lst: List[Preconditioner], gfu: GridFunction, time_step: int = 0) -> Optional[bool]:
         """
         Function to solve the model.
 
@@ -881,6 +906,9 @@ class Model(ABC):
             precond_lst: A list of preconditioners to use.
             gfu: The gridfunction to store the solution from the current iteration.
             time_step: What time step values to use if _apply_dirichlet_bcs_to must be called.
+
+        Returns:
+            Nonlinear convergence if reported by the model, or None.
         """
 
     def linear_solve(self, a_assembled: BilinearForm, L_assembled: LinearForm, precond: Preconditioner,
@@ -904,6 +932,10 @@ class Model(ABC):
                 raise ValueError('Must constrain Dirichlet DOFs if not providing a preconditioner.')
 
         freedofs: Optional[BitArray] = self.fes.FreeDofs()
+        stats = self._step_stats
+        if stats is not None:
+            stats.n_solves += 1
+            start = time.perf_counter()
 
         if self.linear_solver == 'direct':
             # prefer PARDISO if available, else use UMFPACK, note that pip version of NGSolve does
@@ -915,7 +947,14 @@ class Model(ABC):
             else:
                 raise NameError("NGSolve compiled without PARDISO or UMFPACK support.")
 
+            if stats is not None:
+                stats.n_factorizations += 1
+                start = time.perf_counter()
             inv = a_assembled.mat.Inverse(freedofs=freedofs, inverse=inverse_solver)
+            if stats is not None:
+                end = time.perf_counter()
+                stats.t_factor += end - start
+                start = end
 
             r = L_assembled.vec.CreateVector()
             r.data = L_assembled.vec - a_assembled.mat * gfu.vec
@@ -945,6 +984,9 @@ class Model(ABC):
         else:
             logging.error('No linear solver specified.')
             raise ValueError("No linear solver specified.")
+
+        if stats is not None:
+            stats.t_solve += time.perf_counter() - start
 
     def linearized_solve(self, a_assembled: BilinearForm, L_assembled: LinearForm, precond: Preconditioner, gfu: GridFunction) -> Tuple[float, float]:
         """

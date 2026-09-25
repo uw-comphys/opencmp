@@ -49,13 +49,11 @@ class AdaptiveTwoStep(BaseAdaptiveTransientMultiStepSolver):
 
     def _assemble(self) -> None:
         for i in range(len(self.a_pred)):
-            self.a_pred[i].Assemble()
-            self.L_pred[i].Assemble()
+            self.model._assemble_forms(self.a_pred[i], self.L_pred[i])
         self._update_preconditioners(self.preconditioner_pred)
 
         for i in range(len(self.a_corr)):
-            self.a_corr[i].Assemble()
-            self.L_corr[i].Assemble()
+            self.model._assemble_forms(self.a_corr[i], self.L_corr[i])
         self._update_preconditioners(self.preconditioner_corr)
 
     def _create_linear_and_bilinear_forms(self) -> None:
@@ -70,12 +68,10 @@ class AdaptiveTwoStep(BaseAdaptiveTransientMultiStepSolver):
         self._assemble()
 
     def _single_solve(self) -> bool:
-        if self.model.solve_single_step(self.a_pred, self.L_pred, self.preconditioner_pred,
-                                        self.gfu_pred) is False:
+        if self._solve_model_step(self.a_pred, self.L_pred, self.preconditioner_pred, self.gfu_pred) is False:
             return self._discard_diverged_solve()
 
-        if self.model.solve_single_step(self.a_corr, self.L_corr, self.preconditioner_corr,
-                                        self.gfu) is False:
+        if self._solve_model_step(self.a_corr, self.L_corr, self.preconditioner_corr, self.gfu) is False:
             return self._discard_diverged_solve()
 
         return True

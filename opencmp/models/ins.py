@@ -349,8 +349,7 @@ class INS(Model):
             while not done_iterating:
                 self.apply_dirichlet_bcs_to(gfu, time_step=time_step)
 
-                a_lst[0].Assemble()
-                L_lst[0].Assemble()
+                self._assemble_forms(a_lst[0], L_lst[0])
                 if precond_lst[0] is not None:
                     precond_lst[0].Update()
 

@@ -17,17 +17,21 @@
 
 from __future__ import annotations
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
+import csv
 import math
 import logging
-from typing import Dict, List, Optional, Tuple, Type
+from typing import Dict, Iterator, List, Optional, Tuple, Type
 import sys
+import time
 
 import ngsolve as ngs
-from ngsolve import CoefficientFunction, GridFunction, Preconditioner
+from ngsolve import BilinearForm, CoefficientFunction, GridFunction, LinearForm, Preconditioner
 import numpy as np
 from pathlib import Path
 
 from ..models import Model
+from ..models.base_model import _StepStats
 from ..config_functions import ConfigParser
 from ..helpers.saving import SolutionFileSaver
 from ..helpers.error import calc_error
@@ -81,6 +85,9 @@ scheme_dt_coef = {'explicit euler': [1.0],
                   'adaptive IMEX': [1.0, 1.0, 1.0],
                   'RK 222': [1.0, 0.5 * (2.0 - ngs.sqrt(2.0))],
                   'RK 232': [1.0, 1.0, 0.5 * (2.0 - ngs.sqrt(2.0))]}
+
+_SOLVER_STATS_HEADER = ['step', 't', 'dt', 'accepted', 'converged', 'n_solves', 'n_factorizations',
+                        't_assembly', 't_factor', 't_solve', 't_step']
 
 
 class Solver(ABC):
@@ -283,6 +290,19 @@ class Solver(ABC):
         # Initialize model
         self.model = model_class(self.config, self.t_param)
 
+        self._solver_stats_path: Optional[Path] = None
+        if self.transient and self.config.get_item(['OTHER', 'solver_stats'], bool, quiet=True):
+            path = Path(self.model.run_dir) / 'output' / 'solver_stats.csv'
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open('a+', newline='', encoding='utf-8') as stream:
+                stream.seek(0)
+                header = next(csv.reader(stream), None)
+                if header is None:
+                    csv.writer(stream).writerow(_SOLVER_STATS_HEADER)
+                elif header != _SOLVER_STATS_HEADER:
+                    raise ValueError(f'Unexpected solver statistics columns in {path}. Move the file before rerunning.')
+            self._solver_stats_path = path
+
         if self.model.nonlinear:
             self.nonlinear_solver = self.config.get_item(['SOLVER', 'nonlinear_solver'], str)
             self.nonlinear_max_iterations = self.config.get_item(['SOLVER', 'nonlinear_max_iterations'], int)
@@ -371,8 +391,7 @@ class Solver(ABC):
         """
         assert len(self.a) == len(self.L)
         for i in range(len(self.a)):
-            self.a[i].Assemble()
-            self.L[i].Assemble()
+            self.model._assemble_forms(self.a[i], self.L[i])
 
         self._update_preconditioners()
 
@@ -419,6 +438,52 @@ class Solver(ABC):
             return 42
         else:
             return min(dts_pos)
+
+    @contextmanager
+    def _record_step_stats(self) -> Iterator[Optional[_StepStats]]:
+        """Record the cost and outcome of one transient step attempt."""
+        path = self._solver_stats_path
+        if path is None:
+            yield None
+            return
+
+        step = self.num_iters
+        dt = self.dt_param[0].Get()
+        t = self.t_param[0].Get() + dt
+        stats = _StepStats()
+        self.model._step_stats = stats
+        start = time.perf_counter()
+        try:
+            yield stats
+        except SystemExit:
+            self._write_solver_stats(path, step, t, dt, stats, time.perf_counter() - start)
+            raise
+        else:
+            self._write_solver_stats(path, step, t, dt, stats, time.perf_counter() - start)
+        finally:
+            self.model._step_stats = None
+
+    @staticmethod
+    def _write_solver_stats(path: Path, step: int, t: float, dt: float, stats: _StepStats, t_step: float) -> None:
+        """Append a row using the attempted time and size, before any adaptive rollback."""
+        converged = None
+        if any(status is False for status in stats.convergence):
+            converged = 0
+        elif stats.convergence and all(status is True for status in stats.convergence):
+            converged = 1
+        with path.open('a', newline='', encoding='utf-8') as stream:
+            csv.writer(stream).writerow([step, t, dt, int(stats.accepted), converged, stats.n_solves,
+                                         stats.n_factorizations, stats.t_assembly, stats.t_factor, stats.t_solve,
+                                         t_step])
+
+    def _solve_model_step(self, a: List[BilinearForm], L: List[LinearForm], preconditioners: List[Preconditioner],
+                          gfu: GridFunction, time_step: int = 0) -> Optional[bool]:
+        """Solve a transient stage and collect model-reported convergence."""
+        converged = self.model.solve_single_step(a, L, preconditioners, gfu, time_step)
+        stats = getattr(self.model, '_step_stats', None)
+        if stats is not None:
+            stats.convergence.append(converged)
+        return converged
 
     def _log_timestep(self, accepted: bool, error_abs: float, error_rel: float, component: str) -> None:
         """
@@ -521,36 +586,35 @@ class Solver(ABC):
         if self.transient:
             # Loop until an iteration is accepted, or until the max number of attempts is reached
             while True:
-                # Update time. The calculation for the new dt ensures we don't overshoot the final time.
-                # The new time step (dt) gets updated at the end of the solve (in the case of adaptive time-stepping,
-                # otherwise it is constant).
-                if self.scheme_type == 'RK':
-                    for i in range(len(self.t_param)):
-                        self.t_param[i].Set(self.t_param[i].Get() + self.dt_param[0].Get())
-                else:
-                    for i in range(len(self.t_param)):
-                        self.t_param[i].Set(self.t_param[i].Get() + self.dt_param[i].Get())
+                with self._record_step_stats() as stats:
+                    # Advance time. Adaptive stepping updates dt at the end of the solve.
+                    if self.scheme_type == 'RK':
+                        for i in range(len(self.t_param)):
+                            self.t_param[i].Set(self.t_param[i].Get() + self.dt_param[0].Get())
+                    else:
+                        for i in range(len(self.t_param)):
+                            self.t_param[i].Set(self.t_param[i].Get() + self.dt_param[i].Get())
 
-                if self.model.DIM and self.model.DIM_solver.rigid_body_motion:
-                    # If using rigid body motion need to update the phase field to reflect the new location of the
-                    # phase field.
-                    gridfunction_rigid_body_motion(self.t_param[0], self.model.DIM_solver.phi_gfu_orig,
-                                                   self.model.DIM_solver.phi_gfu, self.model.DIM_solver.inv_R,
-                                                   self.model.mesh, self.model.DIM_solver.N,
-                                                   self.model.DIM_solver.scale, self.model.DIM_solver.offset)
+                    if self.model.DIM and self.model.DIM_solver.rigid_body_motion:
+                        # Refresh the phase field at the attempted time.
+                        gridfunction_rigid_body_motion(self.t_param[0], self.model.DIM_solver.phi_gfu_orig,
+                                                       self.model.DIM_solver.phi_gfu, self.model.DIM_solver.inv_R,
+                                                       self.model.mesh, self.model.DIM_solver.N,
+                                                       self.model.DIM_solver.scale, self.model.DIM_solver.offset)
 
+                    self._apply_boundary_conditions()
+                    self._re_assemble()
 
-                self._apply_boundary_conditions()
+                    # A model may explicitly report that its nonlinear solve diverged.
+                    if self._single_solve() is False and self.adaptive:
+                        accept_this_iteration, local_error_abs, local_error_rel, component = \
+                            self._update_time_step(nonlinear_failed=True)
+                    else:
+                        # Calculate local error, accept/reject current result, and update timestep
+                        accept_this_iteration, local_error_abs, local_error_rel, component = self._update_time_step()
 
-                self._re_assemble()
-
-                # A model may explicitly report that its nonlinear solve diverged.
-                if self._single_solve() is False and self.adaptive:
-                    accept_this_iteration, local_error_abs, local_error_rel, component = \
-                        self._update_time_step(nonlinear_failed=True)
-                else:
-                    # Calculate local error, accept/reject current result, and update timestep
-                    accept_this_iteration, local_error_abs, local_error_rel, component = self._update_time_step()
+                    if stats is not None:
+                        stats.accepted = accept_this_iteration
 
                 # Log information about the current timestep
                 self._log_timestep(accept_this_iteration, local_error_abs, local_error_rel, component)
@@ -905,7 +969,7 @@ class Solver(ABC):
         self.assemble()
 
     @abstractmethod
-    def _single_solve(self) -> None:
+    def _single_solve(self) -> Optional[bool]:
         """
         Function to solve the model for the current time step.
         """

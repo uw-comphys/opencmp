@@ -600,8 +600,7 @@ class KEpsilonINS(INS):
                 self._update_wall_function()
 
             self.apply_dirichlet_bcs_to(gfu, time_step)
-            a_lst[0].Assemble()
-            L_lst[0].Assemble()
+            self._assemble_forms(a_lst[0], L_lst[0])
             if precond_lst[0] is not None:
                 precond_lst[0].Update()
             self.linear_solve(a_lst[0], L_lst[0], precond_lst[0], gfu)
