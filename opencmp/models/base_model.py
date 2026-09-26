@@ -45,6 +45,9 @@ class _StepStats:
     t_assembly: float = 0.0
     t_factor: float = 0.0
     t_solve: float = 0.0
+    cpu_assembly: float = 0.0
+    cpu_factor: float = 0.0
+    cpu_solve: float = 0.0
     accepted: bool = False
     convergence: List[Optional[bool]] = field(default_factory=list)
 
@@ -885,10 +888,12 @@ class Model(ABC):
         stats = self._step_stats
         if stats is not None:
             start = time.perf_counter()
+            cpu_start = time.process_time()
         a.Assemble()
         L.Assemble()
         if stats is not None:
             stats.t_assembly += time.perf_counter() - start
+            stats.cpu_assembly += time.process_time() - cpu_start
 
     @abstractmethod
     def solve_single_step(self, a_lst: List[BilinearForm], L_lst: List[LinearForm],
@@ -936,6 +941,7 @@ class Model(ABC):
         if stats is not None:
             stats.n_solves += 1
             start = time.perf_counter()
+            cpu_start = time.process_time()
 
         if self.linear_solver == 'direct':
             # prefer PARDISO if available, else use UMFPACK, note that pip version of NGSolve does
@@ -950,11 +956,15 @@ class Model(ABC):
             if stats is not None:
                 stats.n_factorizations += 1
                 start = time.perf_counter()
+                cpu_start = time.process_time()
             inv = a_assembled.mat.Inverse(freedofs=freedofs, inverse=inverse_solver)
             if stats is not None:
                 end = time.perf_counter()
+                cpu_end = time.process_time()
                 stats.t_factor += end - start
+                stats.cpu_factor += cpu_end - cpu_start
                 start = end
+                cpu_start = cpu_end
 
             r = L_assembled.vec.CreateVector()
             r.data = L_assembled.vec - a_assembled.mat * gfu.vec
@@ -987,6 +997,7 @@ class Model(ABC):
 
         if stats is not None:
             stats.t_solve += time.perf_counter() - start
+            stats.cpu_solve += time.process_time() - cpu_start
 
     def linearized_solve(self, a_assembled: BilinearForm, L_assembled: LinearForm, precond: Preconditioner, gfu: GridFunction) -> Tuple[float, float]:
         """

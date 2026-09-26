@@ -87,7 +87,8 @@ scheme_dt_coef = {'explicit euler': [1.0],
                   'RK 232': [1.0, 1.0, 0.5 * (2.0 - ngs.sqrt(2.0))]}
 
 _SOLVER_STATS_HEADER = ['step', 't', 'dt', 'accepted', 'converged', 'n_solves', 'n_factorizations',
-                        't_assembly', 't_factor', 't_solve', 't_step']
+                        't_assembly', 't_factor', 't_solve', 't_step',
+                        'cpu_assembly', 'cpu_factor', 'cpu_solve', 'cpu_step']
 
 
 class Solver(ABC):
@@ -453,19 +454,23 @@ class Solver(ABC):
         stats = _StepStats()
         self.model._step_stats = stats
         start = time.perf_counter()
+        cpu_start = time.process_time()
         try:
             yield stats
         except SystemExit:
-            self._write_solver_stats(path, step, t, dt, stats, time.perf_counter() - start)
+            self._write_solver_stats(path, step, t, dt, stats, start, cpu_start)
             raise
         else:
-            self._write_solver_stats(path, step, t, dt, stats, time.perf_counter() - start)
+            self._write_solver_stats(path, step, t, dt, stats, start, cpu_start)
         finally:
             self.model._step_stats = None
 
     @staticmethod
-    def _write_solver_stats(path: Path, step: int, t: float, dt: float, stats: _StepStats, t_step: float) -> None:
+    def _write_solver_stats(path: Path, step: int, t: float, dt: float, stats: _StepStats,
+                            start: float, cpu_start: float) -> None:
         """Append a row using the attempted time and size, before any adaptive rollback."""
+        t_step = time.perf_counter() - start
+        cpu_step = time.process_time() - cpu_start
         converged = None
         if any(status is False for status in stats.convergence):
             converged = 0
@@ -474,7 +479,7 @@ class Solver(ABC):
         with path.open('a', newline='', encoding='utf-8') as stream:
             csv.writer(stream).writerow([step, t, dt, int(stats.accepted), converged, stats.n_solves,
                                          stats.n_factorizations, stats.t_assembly, stats.t_factor, stats.t_solve,
-                                         t_step])
+                                         t_step, stats.cpu_assembly, stats.cpu_factor, stats.cpu_solve, cpu_step])
 
     def _solve_model_step(self, a: List[BilinearForm], L: List[LinearForm], preconditioners: List[Preconditioner],
                           gfu: GridFunction, time_step: int = 0) -> Optional[bool]:

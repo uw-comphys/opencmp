@@ -4,7 +4,7 @@ import csv
 from collections import Counter
 from pathlib import Path
 from shutil import copytree, ignore_patterns
-from time import perf_counter
+from time import perf_counter, process_time
 from typing import Callable, Optional
 
 import ngsolve as ngs
@@ -19,7 +19,8 @@ from opencmp.solvers import Solver, get_solver_class
 POISSON = 'poisson/transient_coarse'
 INS = 'ins/sinusoidal_transient'
 FIELDS = ['step', 't', 'dt', 'accepted', 'converged', 'n_solves', 'n_factorizations',
-          't_assembly', 't_factor', 't_solve', 't_step']
+          't_assembly', 't_factor', 't_solve', 't_step',
+          'cpu_assembly', 'cpu_factor', 'cpu_solve', 'cpu_step']
 
 
 def _proxy_config(case: str, run_dir: Path, *, stats: bool) -> ConfigParser:
@@ -55,8 +56,10 @@ def test_solver_stats_match_transient_work(
         def tracked(*args, **kwargs):
             calls[name] += 1
             start = perf_counter()
+            cpu_start = process_time()
             result = operation(*args, **kwargs)
             elapsed[name] += perf_counter() - start
+            elapsed['cpu_' + name] += process_time() - cpu_start
             return result
         return tracked
 
@@ -103,11 +106,18 @@ def test_solver_stats_match_transient_work(
         expected_assemblies = 1 + counts['solve'] if case == INS else 1
         assert counts['bilinear'] == counts['linear'] == expected_assemblies
 
-        assembly, factor, solve, step = (float(row[field]) for field in FIELDS[-4:])
+        assembly, factor, solve, step = (float(row[field]) for field in FIELDS[7:11])
         assert assembly >= 0.99 * (times['bilinear'] + times['linear']) > 0
         assert factor >= 0.99 * times['factor'] > 0
         assert solve > 0
         assert assembly + factor + solve <= step * 1.00001
+
+        cpu_assembly, cpu_factor, cpu_solve, cpu_step = (float(row[field]) for field in FIELDS[-4:])
+        assert cpu_assembly >= 0.99 * (times['cpu_bilinear'] + times['cpu_linear']) > 0
+        assert cpu_factor >= 0.99 * times['cpu_factor'] > 0
+        assert cpu_solve > 0
+        assert cpu_factor + cpu_solve <= times['cpu_solve'] * 1.00001
+        assert cpu_assembly + cpu_factor + cpu_solve <= cpu_step * 1.00001
 
 
 def test_solver_stats_capture_rejected_attempt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
