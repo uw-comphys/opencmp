@@ -19,6 +19,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
 import csv
+from itertools import islice
 import math
 import logging
 from typing import Dict, Iterator, List, Optional, Tuple, Type
@@ -294,14 +295,7 @@ class Solver(ABC):
         self._solver_stats_path: Optional[Path] = None
         if self.transient and self.config.get_item(['OTHER', 'solver_stats'], bool, quiet=True):
             path = Path(self.model.run_dir) / 'output' / 'solver_stats.csv'
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with path.open('a+', newline='', encoding='utf-8') as stream:
-                stream.seek(0)
-                header = next(csv.reader(stream), None)
-                if header is None:
-                    csv.writer(stream).writerow(_SOLVER_STATS_HEADER)
-                elif header != _SOLVER_STATS_HEADER:
-                    raise ValueError(f'Unexpected solver statistics columns in {path}. Move the file before rerunning.')
+            self._stats_step_offset = self._prepare_solver_stats(path, restart_time if resume_requested else None)
             self._solver_stats_path = path
 
         if self.model.nonlinear:
@@ -440,6 +434,41 @@ class Solver(ABC):
         else:
             return min(dts_pos)
 
+    @staticmethod
+    def _prepare_solver_stats(path: Path, restart_time: Optional[float]) -> int:
+        """Keep history through the accepted checkpoint and return the next CSV step number."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        offset = keep = 0
+        with path.open('a+', newline='', encoding='utf-8') as stream:
+            stream.seek(0)
+            rows = csv.DictReader(stream)
+            if rows.fieldnames is None:
+                csv.writer(stream).writerow(_SOLVER_STATS_HEADER)
+                return 0
+            if rows.fieldnames != _SOLVER_STATS_HEADER:
+                raise ValueError(f'Unexpected solver statistics columns in {path}. Move the file before rerunning.')
+            if restart_time is not None:
+                for index, row in enumerate(rows, 1):
+                    if row['accepted'] == '1' and float(row['t']) == restart_time:
+                        offset = int(row['step']) + 1
+                        keep = index
+                        if next(rows, None) is None:
+                            return offset
+                        break
+                if not keep:
+                    logging.warning('No accepted statistics row at t=%s. Starting at step 0.', restart_time)
+
+        # Preserve the original run before starting over or replaying an earlier checkpoint.
+        archive = path.with_name(f'solver_stats_{time.time_ns()}.csv')
+        path.rename(archive)
+        with path.open('x', newline='', encoding='utf-8') as stream:
+            writer = csv.writer(stream)
+            writer.writerow(_SOLVER_STATS_HEADER)
+            if keep:
+                with archive.open(newline='', encoding='utf-8') as previous:
+                    writer.writerows(islice(csv.reader(previous), 1, keep + 1))
+        return offset
+
     @contextmanager
     def _record_step_stats(self) -> Iterator[Optional[_StepStats]]:
         """Record the cost and outcome of one transient step attempt."""
@@ -448,7 +477,7 @@ class Solver(ABC):
             yield None
             return
 
-        step = self.num_iters
+        step = self._stats_step_offset + self.num_iters
         dt = self.dt_param[0].Get()
         t = self.t_param[0].Get() + dt
         stats = _StepStats()

@@ -167,3 +167,54 @@ def test_solver_stats_capture_rejected_attempt(tmp_path: Path, monkeypatch: pyte
     assert retry['step'] == rejected['step']
     assert (retry['accepted'], retry['converged'], retry['n_solves']) == ('1', '', '2')
     assert 0 < float(retry['t']) == float(retry['dt']) < float(rejected['dt'])
+
+
+@pytest.mark.parametrize('history', ['latest', 'earlier', 'disabled', 'fresh'])
+def test_solver_stats_restart(tmp_path: Path, history: str) -> None:
+    run_dir = tmp_path / 'case'
+    config = _proxy_config('restart/transient_poisson', run_dir, stats=history != 'disabled')
+    config['TRANSIENT']['time_range'] = '0.0, 0.02'
+    _make_solver(config).solve()
+    path = run_dir / 'output' / 'solver_stats.csv'
+    if history == 'disabled':
+        assert not path.exists()
+    original = path.read_bytes() if path.exists() else None
+
+    config['OTHER']['solver_stats'] = 'True'
+    config['TRANSIENT']['time_range'] = '0.0, 0.03'
+    if history != 'fresh':
+        config['OTHER']['resume_from_previous'] = 'True'
+        config['OTHER']['restart_from'] = 'output/poisson_sol/poisson_0.01.sol' if history == 'earlier' else 'LATEST'
+    solver = _make_solver(config)
+    solver.solve()
+
+    rows = _read_stats(run_dir)
+    times = [0.03] if history == 'disabled' else [0.01, 0.02, 0.03]
+    assert [float(row['t']) for row in rows] == pytest.approx(times)
+    assert [int(row['step']) for row in rows] == list(range(len(times)))
+    if history == 'latest':
+        assert path.read_bytes().startswith(original)
+    assert solver.num_iters == {'latest': 1, 'earlier': 2, 'disabled': 1, 'fresh': 3}[history]
+    archives = list(path.parent.glob('solver_stats_*.csv'))
+    if history in ('earlier', 'fresh'):
+        assert len(archives) == 1
+        assert archives[0].read_bytes() == original
+    else:
+        assert not archives
+
+
+def test_solver_stats_restart_skips_rejected_attempt(tmp_path: Path) -> None:
+    path = tmp_path / 'solver_stats.csv'
+    with path.open('w', newline='') as stream:
+        writer = csv.DictWriter(stream, fieldnames=FIELDS)
+        writer.writeheader()
+        writer.writerow(dict(step=4, t=0.1, accepted=0))
+        writer.writerow(dict(step=4, t=0.09, accepted=1))
+        writer.writerow(dict(step=5, t=0.1, accepted=1))
+
+    assert Solver._prepare_solver_stats(path, 0.1) == 6
+    original = path.read_bytes()
+    assert Solver._prepare_solver_stats(path, 0.05) == 0
+    assert path.read_text().splitlines() == [','.join(FIELDS)]
+    archive, = tmp_path.glob('solver_stats_*.csv')
+    assert archive.read_bytes() == original
