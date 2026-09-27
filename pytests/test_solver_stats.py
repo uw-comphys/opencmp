@@ -96,7 +96,7 @@ def test_solver_stats_match_transient_work(
     assert [float(row['t']) for row in rows] == pytest.approx([0.001, 0.002, 0.0025])
     assert [float(row['dt']) for row in rows] == pytest.approx([0.001, 0.001, 0.0005])
     assert [row['accepted'] for row in rows] == ['1'] * 3
-    assert [row['converged'] for row in rows] == [''] * 3
+    assert [row['converged'] for row in rows] == ['1' if case == INS else ''] * 3
     if case == INS:
         assert any(counts['solve'] > 1 for counts, _ in enabled_steps)
 
@@ -118,6 +118,27 @@ def test_solver_stats_match_transient_work(
         assert cpu_solve > 0
         assert cpu_factor + cpu_solve <= times['cpu_solve'] * 1.00001
         assert cpu_assembly + cpu_factor + cpu_solve <= cpu_step * 1.00001
+
+
+@pytest.mark.parametrize('case', [INS, 'k_epsilon'])
+@pytest.mark.parametrize('tolerance, expected', [('0.0', '0'), ('1e6', '1')])
+def test_nonlinear_status_is_independent_of_step_acceptance(
+        case: str, tolerance: str, expected: str, tmp_path: Path) -> None:
+    def run(stats: bool) -> np.ndarray:
+        config = _proxy_config(case, tmp_path / ('enabled' if stats else 'disabled'), stats=stats)
+        config['TRANSIENT']['scheme'] = 'adaptive two step'
+        config['TRANSIENT']['time_range'] = '0.0, 0.001'
+        config['TRANSIENT']['dt_tolerance'] = 'relative -> 1e-5\nabsolute -> 1.0'
+        config['SOLVER']['nonlinear_max_iterations'] = '1'
+        config['SOLVER']['nonlinear_tolerance'] = f'relative -> 0.0\nabsolute -> {tolerance}'
+        solver = _make_solver(config)
+        result = solver.solve()
+        assert solver.num_iters == 1
+        return result.vec.FV().NumPy().copy()
+
+    np.testing.assert_allclose(run(True), run(False), rtol=1e-10, atol=1e-12)
+    row, = _read_stats(tmp_path / 'enabled')
+    assert (row['accepted'], row['converged'], row['n_solves']) == ('1', expected, '2')
 
 
 def test_solver_stats_capture_rejected_attempt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

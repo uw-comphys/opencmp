@@ -364,7 +364,11 @@ class INS(Model):
                     print(num_iteration, err)
 
                 self.W[comp_index].vec.data = gfu.components[comp_index].vec
-                done_iterating = (err < self.abs_nonlinear_tolerance + self.rel_nonlinear_tolerance * gfu_norm) or (num_iteration > self.nonlinear_max_iters)
+                converged = err < self.abs_nonlinear_tolerance + self.rel_nonlinear_tolerance * gfu_norm
+                done_iterating = converged or num_iteration > self.nonlinear_max_iters
+
+            if self._step_stats is not None:
+                self._step_stats.nonlinear_converged = bool(converged)
         elif self.linearize == 'IMEX':
             self.linear_solve(a_lst[0], L_lst[0], precond_lst[0], gfu)
         else:

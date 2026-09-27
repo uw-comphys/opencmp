@@ -49,6 +49,7 @@ class _StepStats:
     cpu_factor: float = 0.0
     cpu_solve: float = 0.0
     accepted: bool = False
+    nonlinear_converged: Optional[bool] = None
     convergence: List[Optional[bool]] = field(default_factory=list)
 
 

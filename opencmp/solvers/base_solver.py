@@ -484,10 +484,13 @@ class Solver(ABC):
     def _solve_model_step(self, a: List[BilinearForm], L: List[LinearForm], preconditioners: List[Preconditioner],
                           gfu: GridFunction, time_step: int = 0) -> Optional[bool]:
         """Solve a transient stage and collect model-reported convergence."""
-        converged = self.model.solve_single_step(a, L, preconditioners, gfu, time_step)
         stats = getattr(self.model, '_step_stats', None)
         if stats is not None:
-            stats.convergence.append(converged)
+            stats.nonlinear_converged = None
+        converged = self.model.solve_single_step(a, L, preconditioners, gfu, time_step)
+        if stats is not None:
+            # Only the model's return value can trigger an adaptive retry.
+            stats.convergence.append(converged if converged is not None else stats.nonlinear_converged)
         return converged
 
     def _log_timestep(self, accepted: bool, error_abs: float, error_rel: float, component: str) -> None:
