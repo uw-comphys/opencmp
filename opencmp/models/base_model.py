@@ -865,6 +865,10 @@ class Model(ABC):
             iterating between different versions of a linearized weak form.
         """
 
+    def assembles_system_in_solve_single_step(self) -> bool:
+        """Return whether the step solve assembles every system form and updates its preconditioner before use."""
+        return False
+
     @abstractmethod
     def solve_single_step(self, a_lst: List[BilinearForm], L_lst: List[LinearForm],
                          precond_lst: List[Preconditioner], gfu: GridFunction, time_step: int = 0) -> None:

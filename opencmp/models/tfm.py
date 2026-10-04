@@ -863,6 +863,10 @@ class TwoFluidModel(Model):
     # Phase 3 — nonlinear (Picard) solver
     # ------------------------------------------------------------------
 
+    def assembles_system_in_solve_single_step(self) -> bool:
+        """Declare assembly for this model's Picard step solve."""
+        return type(self) is TwoFluidModel and self.linearize == 'Picard'
+
     def solve_single_step(self,
                            a_lst: List[BilinearForm],
                            L_lst: List[LinearForm],

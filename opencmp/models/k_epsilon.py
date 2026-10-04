@@ -580,6 +580,9 @@ class KEpsilonINS(INS):
         forms[0] = form
         return forms
 
+    def assembles_system_in_solve_single_step(self) -> bool:
+        return type(self) is KEpsilonINS
+
     def solve_single_step(self, a_lst: List[BilinearForm],
                           L_lst: List[LinearForm],
                           precond_lst: List[Preconditioner],
