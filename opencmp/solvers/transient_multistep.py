@@ -15,13 +15,15 @@
 # <https://www.gnu.org/licenses/>.                                                                                     #
 ########################################################################################################################
 
-from ..models import Model
+from ..models import INS, Model
+from ..models.base_model import _PicardCorrections
 from typing import Type, Optional
 from ..config_functions import ConfigParser
 from .time_integration_schemes import implicit_euler, explicit_euler, euler_IMEX, crank_nicolson, CNLF, SBDF
 from .base_solver import Solver
 import ngsolve as ngs
 from ngsolve import Preconditioner
+import logging
 from typing import List, Tuple
 
 """
@@ -142,10 +144,48 @@ class TransientMultiStepSolver(Solver):
         self.model.update_model_variables(self.gfu_0_list[0])
 
     def _re_assemble(self) -> None:
-        self._assemble()
+        if not self.picard_corrections:
+            self._assemble()
 
-    def _single_solve(self) -> None:
+    def _single_solve(self) -> Optional[bool]:
+        if self.picard_corrections:
+            return self._solve_with_picard_corrections()
         self.model.solve_single_step(self.a, self.L, self.preconditioners, self.gfu)
+
+    def _solve_with_picard_corrections(self) -> bool:
+        """Retry once with ordinary Picard from the original iterate and wind."""
+        model = self.model
+        x = self.gfu.vec
+        wind = model.W[model.model_components['u']].vec if type(model) is INS else model.UIter.vec
+        original_x = x.CreateVector()
+        original_x.data = x
+        original_wind = wind.CreateVector()
+        original_wind.data = wind
+
+        model._require_picard_convergence = True
+        try:
+            model._picard_corrections = _PicardCorrections(model.fes.FreeDofs())
+            try:
+                if model.solve_single_step(self.a, self.L, self.preconditioners, self.gfu) is True:
+                    return True
+                reason = 'nonlinear iteration cap reached'
+            except RuntimeError as error:
+                reason = str(error)
+            finally:
+                model._picard_corrections = None
+
+            logging.info('Retrying without Picard corrections at t=%g (%s).', self.t_param[0].Get(), reason)
+            x.data = original_x
+            wind.data = original_wind
+            if model.solve_single_step(self.a, self.L, self.preconditioners, self.gfu) is True:
+                return True
+            raise RuntimeError(f'Ordinary Picard retry failed to converge at t={self.t_param[0].Get():g}.')
+        except RuntimeError:
+            x.data = original_x
+            wind.data = original_wind
+            raise
+        finally:
+            model._require_picard_convergence = False
 
     def _update_time_step(self) -> Tuple[bool, float, float, str]:
         # Update all previous timestep solutions.

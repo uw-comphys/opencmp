@@ -16,6 +16,7 @@
 ########################################################################################################################
 
 import logging
+from math import isfinite
 from typing import Dict, List, Tuple, Optional, Union
 
 import ngsolve
@@ -334,7 +335,7 @@ class INS(Model):
         return [L]
 
     def solve_single_step(self, a_lst: List[BilinearForm], L_lst: List[LinearForm],
-                         precond_lst: List[Preconditioner], gfu: GridFunction, time_step: int = 0) -> None:
+                         precond_lst: List[Preconditioner], gfu: GridFunction, time_step: int = 0) -> Optional[bool]:
         if self.linearize == 'Oseen':
             # The component index representing velocity
             component = self.fes.components[self.model_components['u']]
@@ -347,14 +348,7 @@ class INS(Model):
             done_iterating = False
 
             while not done_iterating:
-                self.apply_dirichlet_bcs_to(gfu, time_step=time_step)
-
-                a_lst[0].Assemble()
-                L_lst[0].Assemble()
-                if precond_lst[0] is not None:
-                    precond_lst[0].Update()
-
-                self.linear_solve(a_lst[0], L_lst[0], precond_lst[0], gfu)
+                self._solve_picard_system(a_lst[0], L_lst[0], precond_lst[0], gfu, time_step)
 
                 err = norm("l2_norm", self.W[comp_index], gfu.components[comp_index], self.mesh, component, average=False)
                 gfu_norm = mean(gfu.components[comp_index], self.mesh)
@@ -365,7 +359,14 @@ class INS(Model):
                     print(num_iteration, err)
 
                 self.W[comp_index].vec.data = gfu.components[comp_index].vec
-                done_iterating = (err < self.abs_nonlinear_tolerance + self.rel_nonlinear_tolerance * gfu_norm) or (num_iteration > self.nonlinear_max_iters)
+                tolerance = self.abs_nonlinear_tolerance + self.rel_nonlinear_tolerance * gfu_norm
+                converged = err < tolerance
+                if self._require_picard_convergence:
+                    converged = converged and isfinite(err) and isfinite(tolerance)
+                done_iterating = converged or num_iteration > self.nonlinear_max_iters
+
+            if self._require_picard_convergence:
+                return converged
         elif self.linearize == 'IMEX':
             self.linear_solve(a_lst[0], L_lst[0], precond_lst[0], gfu)
         else:

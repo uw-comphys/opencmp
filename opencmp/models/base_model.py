@@ -17,6 +17,7 @@
 
 from abc import ABC, abstractmethod
 import logging
+from math import isfinite
 from typing import Dict, List, Optional, Tuple, Union, cast
 
 import ngsolve as ngs
@@ -34,6 +35,42 @@ from ..helpers.error import norm, mean
 """
 Module for the base model class.
 """
+
+
+class _PicardCorrectionFailure(RuntimeError):
+    """Signal a failed correction or a nonfinite Picard iterate."""
+
+
+class _PicardCorrections:
+    """Correct the current linearization with a previously factored matrix."""
+
+    def __init__(self, freedofs: BitArray) -> None:
+        self.inverse: Optional[ngs.BaseMatrix] = None
+        self.residual_reduction: Optional[float] = None
+        self._free = ngs.Projector(freedofs, True)
+
+    def apply(self, a: BilinearForm, L: LinearForm, gfu: GridFunction) -> None:
+        """Apply two free-DOF corrections without changing the linearization."""
+        assert self.inverse is not None
+        x = gfu.vec
+        ax = L.vec.CreateVector()
+        residual = L.vec.CreateVector()
+
+        a.Apply(x, ax)
+        residual.data = self._free * (L.vec - ax)
+        before = residual.Norm()
+        if not isfinite(before):
+            raise _PicardCorrectionFailure('nonfinite residual before correction')
+
+        x.data += self.inverse * residual
+        a.Apply(x, ax)
+        residual.data = self._free * (L.vec - ax)
+        after = residual.Norm()
+        if not isfinite(after) or (after > 0.0 and after >= before):
+            raise _PicardCorrectionFailure('first correction failed to reduce the free residual')
+
+        self.residual_reduction = after / before if before > 0.0 else 0.0
+        x.data += self.inverse * residual
 
 
 class Model(ABC):
@@ -178,6 +215,8 @@ class Model(ABC):
 
         self.linear_tolerance = self.config.get_item(['SOLVER', 'linear_tolerance'], float, quiet=True)
         self.linear_max_iterations = self.config.get_item(['SOLVER', 'linear_max_iterations'], int, quiet=True)
+        self._picard_corrections: Optional[_PicardCorrections] = None
+        self._require_picard_convergence = False
 
         # assume model is linear by default
         self.nonlinear = False
@@ -867,7 +906,7 @@ class Model(ABC):
 
     @abstractmethod
     def solve_single_step(self, a_lst: List[BilinearForm], L_lst: List[LinearForm],
-                         precond_lst: List[Preconditioner], gfu: GridFunction, time_step: int = 0) -> None:
+                         precond_lst: List[Preconditioner], gfu: GridFunction, time_step: int = 0) -> Optional[bool]:
         """
         Function to solve the model.
 
@@ -881,6 +920,9 @@ class Model(ABC):
             precond_lst: A list of preconditioners to use.
             gfu: The gridfunction to store the solution from the current iteration.
             time_step: What time step values to use if _apply_dirichlet_bcs_to must be called.
+
+        Returns:
+            Nonlinear convergence when reported by the model.
         """
 
     def linear_solve(self, a_assembled: BilinearForm, L_assembled: LinearForm, precond: Preconditioner,
@@ -916,6 +958,8 @@ class Model(ABC):
                 raise NameError("NGSolve compiled without PARDISO or UMFPACK support.")
 
             inv = a_assembled.mat.Inverse(freedofs=freedofs, inverse=inverse_solver)
+            if self._picard_corrections is not None:
+                self._picard_corrections.inverse = inv
 
             r = L_assembled.vec.CreateVector()
             r.data = L_assembled.vec - a_assembled.mat * gfu.vec
@@ -945,6 +989,32 @@ class Model(ABC):
         else:
             logging.error('No linear solver specified.')
             raise ValueError("No linear solver specified.")
+
+    def _solve_picard_system(self, a: BilinearForm, L: LinearForm, precond: Preconditioner,
+                             gfu: GridFunction, time_step: int,
+                             previous: Optional[ngs.BaseVector] = None) -> None:
+        """Solve the current Picard system using fresh or previously computed factors."""
+        corrections = self._picard_corrections
+        if corrections is not None and corrections.inverse is not None:
+            x = gfu.vec
+            if previous is None:
+                previous = x.CreateVector()
+                previous.data = x
+            self.apply_dirichlet_bcs_to(gfu, time_step)
+            # Applying Dirichlet data can also reset free coefficients.
+            x.data += corrections._free * (previous - x)
+            L.Assemble()
+            corrections.apply(a, L, gfu)
+        else:
+            self.apply_dirichlet_bcs_to(gfu, time_step)
+            a.Assemble()
+            L.Assemble()
+            if precond is not None:
+                precond.Update()
+            self.linear_solve(a, L, precond, gfu)
+
+        if self._require_picard_convergence and not isfinite(gfu.vec.Norm()):
+            raise _PicardCorrectionFailure('nonfinite Picard iterate')
 
     def linearized_solve(self, a_assembled: BilinearForm, L_assembled: LinearForm, precond: Preconditioner, gfu: GridFunction) -> Tuple[float, float]:
         """

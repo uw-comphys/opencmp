@@ -27,7 +27,7 @@ from ngsolve import CoefficientFunction, GridFunction, Preconditioner
 import numpy as np
 from pathlib import Path
 
-from ..models import Model
+from ..models import INS, Model, TwoFluidModel
 from ..config_functions import ConfigParser
 from ..helpers.saving import SolutionFileSaver
 from ..helpers.error import calc_error
@@ -282,6 +282,16 @@ class Solver(ABC):
 
         # Initialize model
         self.model = model_class(self.config, self.t_param)
+
+        self.picard_corrections = self.config.get_item(['SOLVER', 'picard_corrections'], bool, quiet=True)
+        if self.picard_corrections:
+            model = self.model
+            supported_model = (type(model) is INS and model.linearize == 'Oseen') or type(model) is TwoFluidModel
+            if (not self.transient or self.scheme != 'implicit euler' or not supported_model
+                    or model.linear_solver != 'direct' or model.preconditioners != [None]
+                    or model.no_constrained_dofs):
+                raise ValueError('picard_corrections requires fixed-step implicit Euler, Oseen INS or Picard TFM, '
+                                 'and one direct system with constrained DOFs and no preconditioner.')
 
         if self.model.nonlinear:
             self.nonlinear_solver = self.config.get_item(['SOLVER', 'nonlinear_solver'], str)
