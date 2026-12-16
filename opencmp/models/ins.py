@@ -349,8 +349,7 @@ class INS(Model):
             while not done_iterating:
                 self.apply_dirichlet_bcs_to(gfu, time_step=time_step)
 
-                a_lst[0].Assemble()
-                L_lst[0].Assemble()
+                self._assemble_forms(a_lst[0], L_lst[0])
                 if precond_lst[0] is not None:
                     precond_lst[0].Update()
 
@@ -365,7 +364,11 @@ class INS(Model):
                     print(num_iteration, err)
 
                 self.W[comp_index].vec.data = gfu.components[comp_index].vec
-                done_iterating = (err < self.abs_nonlinear_tolerance + self.rel_nonlinear_tolerance * gfu_norm) or (num_iteration > self.nonlinear_max_iters)
+                converged = err < self.abs_nonlinear_tolerance + self.rel_nonlinear_tolerance * gfu_norm
+                done_iterating = converged or num_iteration > self.nonlinear_max_iters
+
+            if self._step_stats is not None:
+                self._step_stats.nonlinear_converged = bool(converged)
         elif self.linearize == 'IMEX':
             self.linear_solve(a_lst[0], L_lst[0], precond_lst[0], gfu)
         else:

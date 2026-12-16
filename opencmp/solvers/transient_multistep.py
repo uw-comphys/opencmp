@@ -63,39 +63,41 @@ class TransientMultiStepSolver(Solver):
             preconditioners = []
 
         while self.num_iters < self.scheme_order - 1:
-            for i in range(len(self.t_param)):
-                self.t_param[i].Set(self.t_param[i].Get() + self.dt_param[i].Get())
+            with self._record_step_stats() as stats:
+                for i in range(len(self.t_param)):
+                    self.t_param[i].Set(self.t_param[i].Get() + self.dt_param[i].Get())
 
-            self.model.apply_dirichlet_bcs_to(self.gfu)
+                self.model.apply_dirichlet_bcs_to(self.gfu)
 
-            for i in range(len(a)):
-                a[i].Assemble()
-                L[i].Assemble()
+                for i in range(len(a)):
+                    self.model._assemble_forms(a[i], L[i])
 
-            for preconditioner in preconditioners:
-                if preconditioner is not None:
-                    preconditioner.Update()
+                for preconditioner in preconditioners:
+                    if preconditioner is not None:
+                        preconditioner.Update()
 
-            self.model.solve_single_step(a, L, preconditioners, self.gfu)
+                self._solve_model_step(a, L, preconditioners, self.gfu)
 
-            self.num_iters += 1
+                self.num_iters += 1
 
-            # Update all previous timestep solutions.
-            for i in range(1, self.scheme_order):
-                self.gfu_0_list[-i].vec.data = self.gfu_0_list[-(i + 1)].vec
+                # Update all previous timestep solutions.
+                for i in range(1, self.scheme_order):
+                    self.gfu_0_list[-i].vec.data = self.gfu_0_list[-(i + 1)].vec
 
-            # Update data in previous timestep with new solution
-            self.gfu_0_list[0].vec.data = self.gfu.vec
+                # Update data in previous timestep with new solution
+                self.gfu_0_list[0].vec.data = self.gfu.vec
 
-            # Update the list of time step parameters.
-            for i in range(1, self.scheme_order + 1):
-                self.dt_param[-i].Set(self.dt_param[-(i + 1)].Get())
+                # Update the list of time step parameters.
+                for i in range(1, self.scheme_order + 1):
+                    self.dt_param[-i].Set(self.dt_param[-(i + 1)].Get())
 
-            # If another startup step must be taken the same very small dt value will be used.
-            self.dt_param[0].Set(1e-10)
+                # If another startup step must be taken the same very small dt value will be used.
+                self.dt_param[0].Set(1e-10)
 
-            # Update the model functions and boundary conditions with the new solution.
-            self.model.update_model_variables(self.gfu_0_list[0])
+                # Update the model functions and boundary conditions with the new solution.
+                self.model.update_model_variables(self.gfu_0_list[0])
+                if stats is not None:
+                    stats.accepted = True
 
             print('')
             print('Starting up.')
@@ -145,7 +147,7 @@ class TransientMultiStepSolver(Solver):
         self._assemble()
 
     def _single_solve(self) -> None:
-        self.model.solve_single_step(self.a, self.L, self.preconditioners, self.gfu)
+        self._solve_model_step(self.a, self.L, self.preconditioners, self.gfu)
 
     def _update_time_step(self) -> Tuple[bool, float, float, str]:
         # Update all previous timestep solutions.

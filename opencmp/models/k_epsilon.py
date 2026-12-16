@@ -591,6 +591,7 @@ class KEpsilonINS(INS):
 
         previous = ngs.GridFunction(self.fes)
 
+        converged = False
         for iteration in range(self.nonlinear_max_iters):
             previous.vec.data = gfu.vec
             self.UIter.vec.data = gfu.vec
@@ -600,8 +601,7 @@ class KEpsilonINS(INS):
                 self._update_wall_function()
 
             self.apply_dirichlet_bcs_to(gfu, time_step)
-            a_lst[0].Assemble()
-            L_lst[0].Assemble()
+            self._assemble_forms(a_lst[0], L_lst[0])
             if precond_lst[0] is not None:
                 precond_lst[0].Update()
             self.linear_solve(a_lst[0], L_lst[0], precond_lst[0], gfu)
@@ -620,6 +620,7 @@ class KEpsilonINS(INS):
                 self.abs_nonlinear_tolerance
                 + self.rel_nonlinear_tolerance * gfu.vec.Norm())
             if difference.Norm() < tolerance:
+                converged = True
                 logging.info(
                     'KEpsilonINS converged in %d nonlinear iteration(s).',
                     iteration + 1)
@@ -628,6 +629,9 @@ class KEpsilonINS(INS):
             logging.warning(
                 'KEpsilonINS did not converge within %d nonlinear iterations.',
                 self.nonlinear_max_iters)
+
+        if self._step_stats is not None:
+            self._step_stats.nonlinear_converged = converged
 
         self.UIter.vec.data = gfu.vec
         self.W[0].vec.data = gfu.components[comp['u']].vec

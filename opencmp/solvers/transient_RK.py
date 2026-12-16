@@ -51,8 +51,7 @@ class TransientRKSolver(Solver):
 
     def _assemble(self) -> None:
         for i in range(len(self.a_list[-self.step])):
-            self.a_list[-self.step][i].Assemble()
-            self.L_list[-self.step][i].Assemble()
+            self.model._assemble_forms(self.a_list[-self.step][i], self.L_list[-self.step][i])
         self._update_preconditioners(self.preconditioner_list[-self.step])
 
     def _create_linear_and_bilinear_forms(self) -> None:
@@ -98,7 +97,8 @@ class TransientRKSolver(Solver):
     def _single_solve(self) -> None:
         # Have already assembled the weak form and set the boundary conditions for the first intermediate step.
         # Solve the first intermediate step.
-        self.model.solve_single_step(self.a_list[-1], self.L_list[-1], self.preconditioner_list[-1], self.gfu, self.scheme_order - 1)
+        self._solve_model_step(self.a_list[-1], self.L_list[-1], self.preconditioner_list[-1], self.gfu,
+                               self.scheme_order - 1)
 
         # Update self.gfu_0_list and self.step.
         self._update_intermediate_step()
@@ -111,7 +111,8 @@ class TransientRKSolver(Solver):
             self._re_assemble()
 
             # Solve the next intermediate step.
-            self.model.solve_single_step(self.a_list[-self.step], self.L_list[-self.step], self.preconditioner_list[-self.step], self.gfu, self.scheme_order - self.step)
+            self._solve_model_step(self.a_list[-self.step], self.L_list[-self.step], self.preconditioner_list[-self.step],
+                                   self.gfu, self.scheme_order - self.step)
 
             # Update self.gfu_0_list and self.step.
             self._update_intermediate_step()

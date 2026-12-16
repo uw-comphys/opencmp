@@ -59,7 +59,7 @@ class AdaptiveIMEX(BaseAdaptiveTransientMultiStepSolver):
         self._update_preconditioners(self.preconditioner_pred)
 
     def _single_solve(self) -> None:
-        self.model.solve_single_step(self.a_pred, self.L_pred, self.preconditioner_pred, self.gfu_pred)
+        self._solve_model_step(self.a_pred, self.L_pred, self.preconditioner_pred, self.gfu_pred)
 
         # Correction only happens to the velocity.
         component = self.model.model_components['u']

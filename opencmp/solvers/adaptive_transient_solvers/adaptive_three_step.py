@@ -53,8 +53,7 @@ class AdaptiveThreeStep(BaseAdaptiveTransientRKSolver):
 
     def _assemble(self) -> None:
         for i in range(len(self.a_long)):
-            self.a_long[i].Assemble()
-            self.L_long[i].Assemble()
+            self.model._assemble_forms(self.a_long[i], self.L_long[i])
 
     def _create_linear_and_bilinear_forms(self) -> None:
         #t_param    = [t^n+1,         t^n+1/2,         t^n]
@@ -75,8 +74,7 @@ class AdaptiveThreeStep(BaseAdaptiveTransientRKSolver):
 
     def _single_solve(self) -> bool:
         # Single solve for the full time step.
-        if self.model.solve_single_step(self.a_long, self.L_long, self.preconditioner_long,
-                                        self.gfu_long, 0) is False:
+        if self._solve_model_step(self.a_long, self.L_long, self.preconditioner_long, self.gfu_long, 0) is False:
             return self._discard_diverged_solve()
 
         # Update the linearization terms back to their t^n values.
@@ -85,12 +83,10 @@ class AdaptiveThreeStep(BaseAdaptiveTransientRKSolver):
 
         # Single solve for the first half of the time step.
         for i in range(len(self.a_short)):
-            self.a_short[i].Assemble()
-            self.L_short[i].Assemble()
+            self.model._assemble_forms(self.a_short[i], self.L_short[i])
 
         self._update_preconditioners(self.preconditioner_short)
-        if self.model.solve_single_step(self.a_short, self.L_short, self.preconditioner_short,
-                                        self.gfu_short, 1) is False:
+        if self._solve_model_step(self.a_short, self.L_short, self.preconditioner_short, self.gfu_short, 1) is False:
             return self._discard_diverged_solve()
 
         # Update the model component values at t^n+1/2 now that they have been solved for.
@@ -99,12 +95,10 @@ class AdaptiveThreeStep(BaseAdaptiveTransientRKSolver):
 
         # Single solve for the second half of the time step.
         for i in range(len(self.a)):
-            self.a[i].Assemble()
-            self.L[i].Assemble()
+            self.model._assemble_forms(self.a[i], self.L[i])
 
         self._update_preconditioners(self.preconditioner)
-        if self.model.solve_single_step(self.a, self.L, self.preconditioner,
-                                        self.gfu, 0) is False:
+        if self._solve_model_step(self.a, self.L, self.preconditioner, self.gfu, 0) is False:
             return self._discard_diverged_solve()
 
         return True
