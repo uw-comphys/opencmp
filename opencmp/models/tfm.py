@@ -16,6 +16,7 @@
 ########################################################################################################################
 
 import logging
+from math import isfinite
 from typing import Dict, List, Optional, Union
 
 import ngsolve as ngs
@@ -887,14 +888,7 @@ class TwoFluidModel(Model):
             # Update Picard wind so that Assemble() picks up the new values
             self.UIter.vec.data = gfu.vec
 
-            self.apply_dirichlet_bcs_to(gfu, time_step)
-
-            a_lst[0].Assemble()
-            L_lst[0].Assemble()
-            if precond_lst[0] is not None:
-                precond_lst[0].Update()
-
-            self.linear_solve(a_lst[0], L_lst[0], precond_lst[0], gfu)
+            self._solve_picard_system(a_lst[0], L_lst[0], precond_lst[0], gfu, time_step, self.UIter.vec)
 
             # Per-component relaxation
             for i, rf in enumerate(self.relax_factors):
@@ -924,7 +918,7 @@ class TwoFluidModel(Model):
                 solution_norm = mean(gfu.components[i], self.mesh)
                 tolerance = (self.abs_nonlinear_tolerance
                              + self.rel_nonlinear_tolerance * solution_norm)
-                if err >= tolerance:
+                if err >= tolerance or (self._require_picard_convergence and not (isfinite(err) and isfinite(tolerance))):
                     converged = False
                     break
 

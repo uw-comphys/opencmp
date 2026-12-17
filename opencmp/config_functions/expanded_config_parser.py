@@ -36,6 +36,7 @@ config_defaults: Dict = {
                'linear_tolerance': 1e-15,
                'linear_max_iterations': 100,
                'linearization_method': 'Oseen',
+               'picard_corrections': False,
                'nonlinear_solver': 'default',
                'nonlinear_tolerance': {'absolute': 0.0, 'relative': 'REQUIRED'},
                'nonlinear_max_iterations': 10},
