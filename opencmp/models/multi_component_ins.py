@@ -448,6 +448,9 @@ class MultiComponentINS(INS):
 
         return [L]
 
+    def assembles_system_in_solve_single_step(self) -> bool:
+        return type(self) is MultiComponentINS and not self.fixed_velocity and self.linearize == 'Oseen'
+
     def solve_single_step(self, a_lst: List[BilinearForm], L_lst: List[LinearForm],
                           precond_lst: List[Preconditioner], gfu: GridFunction, time_step: int = 0) -> None:
         if self.fixed_velocity:

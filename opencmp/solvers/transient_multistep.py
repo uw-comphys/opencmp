@@ -142,6 +142,10 @@ class TransientMultiStepSolver(Solver):
         self.model.update_model_variables(self.gfu_0_list[0])
 
     def _re_assemble(self) -> None:
+        if (type(self) is TransientMultiStepSolver
+                and self.scheme in ('implicit euler', 'crank nicolson')
+                and self.model.assembles_system_in_solve_single_step()):
+            return
         self._assemble()
 
     def _single_solve(self) -> None:

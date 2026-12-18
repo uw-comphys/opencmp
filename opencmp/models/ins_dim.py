@@ -30,6 +30,9 @@ class INSDIM(INS):
     A single phase incompressible Navier-Stokes model with the Diffuse Interface Method.
     """
 
+    def assembles_system_in_solve_single_step(self) -> bool:
+        return type(self) is INSDIM and self.linearize == 'Oseen'
+
     def construct_bilinear_time_ODE(self, U: Union[List[ProxyFunction], List[GridFunction]], V: List[ProxyFunction],
                                     dt: Parameter = Parameter(1.0), time_step: int = 0) -> List[BilinearForm]:
 
