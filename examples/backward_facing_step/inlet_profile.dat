@@ -1,0 +1,17 @@
+# Driver and Seegmiller (1985) zero-angle backward-facing step, measured at x/H = -4.
+# Source: NASA Turbulence Modeling Resource, https://tmbwg.github.io/turbmodels/backstep_val.html
+# y/H, u/Uref, 1000*u'u'/Uref**2, 1000*v'v'/Uref**2
+  1.10   0.657   5.16   2.70
+  1.15   0.696   5.26   2.19
+  1.20   0.719   4.67   2.23
+  1.30   0.760   3.86   2.32
+  1.40   0.790   3.49   2.10
+  1.50   0.818   3.06   2.05
+  1.70   0.870   2.58   1.64
+  2.00   0.926   1.80   1.18
+  2.40   0.982   0.86   0.63
+  2.80   1.003   0.42   0.32
+  3.20   1.003   0.39   0.30
+  3.60   1.000   0.37   0.28
+  4.00   1.001   0.37   0.28
+  5.00   1.001   0.37   0.27

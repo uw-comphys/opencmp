@@ -1,6 +1,5 @@
-[STOKES]
-all = all -> None
-
 [KEpsilonINS]
-u = all -> output/components_sol/u.sol
-p = all -> output/components_sol/p.sol
+u       = all -> IMPORT(initial_u)
+p       = all -> 0.0
+k       = all -> IMPORT(initial_k)
+epsilon = all -> IMPORT(initial_epsilon)

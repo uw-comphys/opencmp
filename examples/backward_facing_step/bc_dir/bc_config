@@ -1,12 +1,14 @@
 [DIRICHLET]
-u = inlet -> [1.0, 0.0]
-    wall  -> [0.0, 0.0]
+u       = inlet -> IMPORT(inlet_u)
+          wall  -> [0.0, 0.0]
+k       = inlet -> IMPORT(inlet_k)
+epsilon = inlet -> IMPORT(inlet_epsilon)
 
 [STRESS]
 u = outlet -> [0.0, 0.0]
 
 [NEUMANN]
-k       =   outlet -> 0.0
-			wall -> 0.0
+k       = outlet -> 0.0
+          wall   -> 0.0
 epsilon = outlet -> 0.0
-			wall -> 0.0
+          wall   -> 0.0
