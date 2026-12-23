@@ -39,9 +39,13 @@ def wall_distance(mesh: ngs.comp.Mesh, wall_boundary: str = 'wall',
 
     Returns:
         The wall-distance field.
+
+    Raises:
+        RuntimeError: If the nonlinear solve does not converge.
     """
 
-    eps = relax * ngs.specialcf.mesh_size
+    scale = ngs.Parameter(relax)
+    eps = scale * ngs.specialcf.mesh_size
     fes = ngs.H1(mesh, order=order, dirichlet=wall_boundary)
     u, v = fes.TnT()
     y = ngs.GridFunction(fes)
@@ -52,7 +56,7 @@ def wall_distance(mesh: ngs.comp.Mesh, wall_boundary: str = 'wall',
     f += 1.0 * v * ngs.dx
     a.Assemble()
     f.Assemble()
-    y.vec.data = a.mat.Inverse(fes.FreeDofs()) * f.vec
+    start = (a.mat.Inverse(fes.FreeDofs()) * f.vec).Evaluate()
 
     gu = ngs.grad(u)
     residual = ngs.BilinearForm(fes)
@@ -60,8 +64,21 @@ def wall_distance(mesh: ngs.comp.Mesh, wall_boundary: str = 'wall',
         ngs.sqrt(gu * gu + 1e-12) * v - v
         + eps * gu * ngs.grad(v)
     ) * ngs.dx
-    ngs.solvers.Newton(residual, y, printing=False)
-    return y
+
+    # Newton can diverge at the target regularization. If it does, start from a
+    # smoother problem and approach the target in steps, then in finer steps.
+    for factors in ((1,), (16, 8, 4, 2, 1),
+                    tuple(2 ** (i / 2) for i in range(12, -1, -1))):
+        y.vec.data = start
+        for factor in factors:
+            scale.Set(factor * relax)
+            status, _ = ngs.solvers.Newton(residual, y, printing=False)
+            if status != 0:
+                break
+        else:
+            return y
+    raise RuntimeError(
+        f"The wall-distance solve for boundary '{wall_boundary}' did not converge.")
 
 
 class KEpsilonWallFunction:
@@ -82,6 +99,11 @@ class KEpsilonWallFunction:
     ``eval_nu_wall``), and its cell average for per-cell quantities
     (``y_plus_cell``, ``epsilon_wall_cell``). Turbulence production is not
     handled here -- ``KEpsilonINS`` owns it.
+
+    With ``integrated=True`` the first row of cells stands for an unresolved
+    viscous/log layer of height h. The ``layer_*`` methods then give the wall
+    viscosity, production shear, dissipation and drag of that layer, using
+    ``y+ = h u_tau / nu`` and the k-based friction velocity.
     """
 
     #: y+ below which the viscous sublayer is assumed (no wall eddy viscosity).
@@ -93,7 +115,7 @@ class KEpsilonWallFunction:
     def __init__(self, mesh: ngs.comp.Mesh, nu: float, C_mu: float, kappa: float,
                  E_log: float = 9.8, wall_boundary: str = "wall",
                  dist_order: int = 2, dist_relax: float = 0.1,
-                 u_tau_method: int = 0) -> None:
+                 u_tau_method: int = 0, integrated: bool = False) -> None:
         self.mesh = mesh
         self.nu = nu                      # laminar kinematic viscosity
         self.C_mu = C_mu
@@ -102,7 +124,10 @@ class KEpsilonWallFunction:
         self.wall_boundary = wall_boundary
         if u_tau_method not in (0, 1):
             raise ValueError('u_tau_method must be 0 (k-based) or 1 (velocity-based).')
+        if integrated and u_tau_method != 0:
+            raise ValueError('The integrated wall layer requires u_tau_method 0 (k-based).')
         self.u_tau_method = u_tau_method
+        self.integrated = integrated
         self._warned_yplus_low = False
         self._warned_yplus_high = False
         self.h = ngs.specialcf.mesh_size
@@ -119,6 +144,7 @@ class KEpsilonWallFunction:
         # undershoot on a degenerate cell producing a negative distance.
         distance = self._dist_cell.vec.FV().NumPy()
         distance[:] = np.maximum(distance, 1e-12)
+        self._layer_height = self._compute_layer_height()
 
         # Zero until the first update(); eval_nu_t is then simply bulk everywhere.
         self.u_tau_cell = ngs.GridFunction(self._fes0)
@@ -251,6 +277,25 @@ class KEpsilonWallFunction:
                 distance = abs(float(np.dot(centroid - points[0], direction)))
             result.append((owners[0], direction, max(distance, 1e-12)))
         return result
+
+    def _compute_layer_height(self) -> ngs.GridFunction:
+        """Wall-normal height of the wall layer in wall cells, one elsewhere.
+
+        A facet owner's height is its altitude over the wall facet, (dim + 1) times
+        the centroid distance; the smaller one is used where a cell owns two wall
+        facets. Vertex-touching cells take the mean height of their owners.
+        """
+        height = ngs.GridFunction(self._fes0)
+        values = height.vec.FV().NumPy()
+        values[:] = np.inf
+        for owner, _, distance in self._wall_facets:
+            dof = self._element_dofs[owner][0]
+            values[dof] = min(values[dof], (self.mesh.dim + 1) * distance)
+        for element_number, sources in self._wall_layer_sources.items():
+            values[self._element_dofs[element_number][0]] = np.mean(
+                [values[self._element_dofs[source][0]] for source in sources])
+        values[~np.isfinite(values)] = 1.0  # never used; avoids dividing by zero
+        return height
 
     def _compute_distance_field(self, order: int, relax: float) -> ngs.GridFunction:
         """Distance to ``wall_boundary`` from a regularized Eikonal solve."""
@@ -415,6 +460,68 @@ class KEpsilonWallFunction:
                          log_layer, viscous_sublayer)
 
     # ------------------------------------------------------------------
+    # Integrated wall layer
+    # ------------------------------------------------------------------
+
+    def _layer_y_plus(self) -> ngs.CoefficientFunction:
+        return self._layer_height * self.u_tau_cell / self.nu
+
+    def _layer_switch(self, log_layer, viscous) -> ngs.CoefficientFunction:
+        """Select by the y+ at the outer edge of the wall layer."""
+        return ngs.IfPos(self._layer_y_plus() - self.YPLUS_VISCOUS, log_layer, viscous)
+
+    def _layer_log_y_plus(self) -> ngs.CoefficientFunction:
+        """Layer y+, held at the threshold below it so logarithms stay valid."""
+        return self._layer_switch(self._layer_y_plus(), self.YPLUS_VISCOUS)
+
+    def _layer_velocity_drop(self) -> ngs.CoefficientFunction:
+        """Velocity change of the linear cell profile across the layer, in wall units.
+
+        Twice the difference between the edge velocity and the mean velocity of
+        the viscous/log profile, so the linear profile matches both.
+        """
+        cut = self.YPLUS_VISCOUS
+        return (2.0 + cut / self._layer_log_y_plus()
+                * (np.log(self.E_log * cut) - 2.0)) / self.kappa
+
+    def layer_viscosity(self) -> ngs.CoefficientFunction:
+        """Eddy viscosity for which the linear profile carries u_tau^2."""
+        return self._layer_switch(
+            self.nu * (self._layer_log_y_plus() / self._layer_velocity_drop() - 1.0), 0.0)
+
+    def layer_shear_rate(self) -> ngs.CoefficientFunction:
+        """Mean of the log-law shear u_tau/(kappa y) over the layer."""
+        return (ngs.log(self._layer_log_y_plus() / self.YPLUS_VISCOUS)
+                * self.u_tau_cell / (self.kappa * self._layer_height))
+
+    def layer_epsilon(self) -> ngs.CoefficientFunction:
+        """Dissipation at the outer edge of the layer."""
+        k_mean = self.u_tau_cell ** 2 / self.C_mu ** 0.5
+        return self._layer_switch(
+            self.u_tau_cell ** 3 / (self.kappa * self._layer_height),
+            2.0 * self.nu * k_mean / self._dist_cell ** 2)
+
+    def layer_epsilon_k_ratio(self) -> ngs.CoefficientFunction:
+        """Layer-mean dissipation divided by the cell-mean k."""
+        return self._layer_switch(
+            self.C_mu ** 0.5 * self.layer_shear_rate(),
+            2.0 * self.nu / self._dist_cell ** 2)
+
+    def layer_drag(self) -> ngs.CoefficientFunction:
+        """Coefficient b of the wall drag b*u per unit density; zero in the sublayer.
+
+        u is the tangential velocity of the linear profile extended to the wall.
+        """
+        y_plus = self._layer_log_y_plus()
+        slip = ngs.log(self.E_log * y_plus) / self.kappa - self._layer_velocity_drop()
+        return self._layer_switch(
+            self.u_tau_cell / ngs.IfPos(slip - 1e-10, slip, 1e-10), 0.0)
+
+    def layer_log_mask(self) -> ngs.CoefficientFunction:
+        """1 where the layer reaches the log region, 0 elsewhere."""
+        return self.mask * self._layer_switch(1.0, 0.0)
+
+    # ------------------------------------------------------------------
     # Eddy viscosity
     # ------------------------------------------------------------------
 
@@ -437,6 +544,8 @@ class KEpsilonWallFunction:
 
     def eval_nu_wall(self, K, epsilon) -> ngs.CoefficientFunction:
         """One wall eddy viscosity branch per wall cell, selected by P0 y+."""
+        if self.integrated:
+            return self.layer_viscosity()
         return self._wall_law(self.y_plus_cell(K), K, epsilon)
 
     def eval_nu_t(self, K, E) -> ngs.CoefficientFunction:

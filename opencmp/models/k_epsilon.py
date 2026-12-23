@@ -52,7 +52,6 @@ class KEpsilonINS(INS):
         'epsilon_floor': 1e-10,
         'max_viscosity_ratio': 1e5,
         'production_limit_coefficient': 10.0,
-        'max_epsilon_k_ratio': 10.0,
         'realizability_coefficient': 1.0,
         'wall_u_tau_method': 0.0,
         'turbulence_hydraulic_diameter': 0.0,
@@ -63,12 +62,18 @@ class KEpsilonINS(INS):
     DEFAULT_OPTIONS = {
         'wall_function': True,
         'wall_boundary': 'wall',
+        # 'standard' keeps no-slip velocity. 'integrated' models the first cell row as
+        # a viscous/log layer and applies its drag in place of tangential no-slip.
+        'wall_treatment': 'standard',
         'production_limiter': True,
         'realizability_limiter': True,
         # Boundary marker whose prescribed velocity generates default inlet and
         # initial k-epsilon data. Empty means that all values remain user supplied.
         'auto_turbulence_inlet': '',
     }
+
+    #: Set by _post_init when wall_treatment is 'integrated'.
+    _integrated_wall = False
 
     def _parameter(self, parameters: Dict, name: str) -> float:
         """Config value if present, else the standard constant from DEFAULT_PARAMETERS.
@@ -144,8 +149,11 @@ class KEpsilonINS(INS):
                                        (floor, 1e20))
 
     def _set_model_parameters(self) -> None:
-        super()._set_model_parameters()
         parameters = self.model_functions.model_parameters_dict
+        if 'max_epsilon_k_ratio' in parameters:
+            raise ValueError('max_epsilon_k_ratio has been removed; the reaction terms use the '
+                             'lagged epsilon/k. Delete it from the model configuration.')
+        super()._set_model_parameters()
         self.C_mu = self._parameter(parameters, 'c_mu')
         self.C_1 = self._parameter(parameters, 'c_1')
         self.C_2 = self._parameter(parameters, 'c_2')
@@ -161,7 +169,6 @@ class KEpsilonINS(INS):
         self.max_viscosity_ratio = self._parameter(parameters, 'max_viscosity_ratio')
         self.production_limit_coefficient = self._parameter(
             parameters, 'production_limit_coefficient')
-        self.max_epsilon_k_ratio = self._parameter(parameters, 'max_epsilon_k_ratio')
         self.realizability_coefficient = self._parameter(
             parameters, 'realizability_coefficient')
         self.wall_u_tau_method = int(self._parameter(
@@ -173,8 +180,6 @@ class KEpsilonINS(INS):
 
         if self.production_limit_coefficient <= 0.0:
             raise ValueError('production_limit_coefficient must be positive.')
-        if self.max_epsilon_k_ratio <= 0.0:
-            raise ValueError('max_epsilon_k_ratio must be positive.')
         if self.wall_u_tau_method not in (0, 1):
             raise ValueError(
                 'wall_u_tau_method must be 0 (k-based) or 1 (velocity-based).')
@@ -199,14 +204,15 @@ class KEpsilonINS(INS):
         self.UIter = ngs.GridFunction(self.fes)
         self.UIter.vec.data = self.IC.vec
 
-        try:
-            relaxation = self.config.get_list(['SOLVER', 'relaxation_factors'], float)
-        except Exception:
-            relaxation = []
-        self.relaxation_factors = (
-            relaxation if len(relaxation) == len(self.model_components)
-            else [1.0] * len(self.model_components)
-        )
+        raw = self.config['SOLVER'].get('relaxation_factors')
+        if raw is None:
+            self.relaxation_factors = [1.0] * len(self.model_components)
+        else:
+            # Whitespace after a comma must not disable under-relaxation.
+            self.relaxation_factors = [float(value) for value in raw.split(',')]
+            if (len(self.relaxation_factors) != len(self.model_components)
+                    or not all(np.isfinite(self.relaxation_factors))):
+                raise ValueError('Expected finite relaxation_factors for u, p, k and epsilon.')
         # Bounding needs a discontinuous L2 space; with CG/H1 turbulence spaces
         # the coefficient floors in _regularized_turbulence are the only safeguard.
         self._bounded = (self.DG and self.element['k'] == 'L2'
@@ -219,6 +225,7 @@ class KEpsilonINS(INS):
         self._k_cell = self.UIter.components[self.model_components['k']]
         self._epsilon_cell = self.UIter.components[self.model_components['epsilon']]
         self._wallf = None
+        self._integrated_wall = self._check_wall_treatment()
         if self.wall_function:
             if not self.DG or self.element['epsilon'] != 'L2':
                 raise NotImplementedError(
@@ -232,6 +239,7 @@ class KEpsilonINS(INS):
                 E_log=self.E_log,
                 wall_boundary=self.wall_boundary,
                 u_tau_method=self.wall_u_tau_method,
+                integrated=self._integrated_wall,
             )
             self._update_wall_function()
 
@@ -243,6 +251,30 @@ class KEpsilonINS(INS):
             self._turbulent_viscosity.append(nu_t.Compile())
 
         self._normal, _, self._penalty, _ = get_special_functions(self.mesh, self.nu)
+
+    def _check_wall_treatment(self) -> bool:
+        """Validate wall_treatment; return whether it is 'integrated'."""
+        if self.wall_treatment not in ('standard', 'integrated'):
+            raise ValueError("wall_treatment must be 'standard' or 'integrated'.")
+        if self.wall_treatment == 'standard':
+            return False
+        if not self.wall_function:
+            raise ValueError("wall_treatment 'integrated' requires wall_function = True.")
+        if self.element['u'] != 'HDiv':
+            raise NotImplementedError("wall_treatment 'integrated' requires HDiv velocity.")
+        # The drag replaces the tangential no-slip terms, so they must be there
+        # and belong to a wall at rest.
+        velocity = self.BC.get('dirichlet', {}).get('u', {})
+        for marker in self.wall_boundary.split('|'):
+            if marker not in velocity:
+                raise ValueError(
+                    f"wall_treatment 'integrated' requires u = 0 on '{marker}'.")
+            for value in velocity[marker]:
+                if ngs.Integrate(ngs.Norm(value), self.mesh,
+                                 definedon=self.mesh.Boundaries(marker)) > 1e-12:
+                    raise NotImplementedError(
+                        "wall_treatment 'integrated' does not support moving walls.")
+        return True
 
     def _apply_auto_turbulence_defaults(self) -> None:
         """Fill missing inlet and initial k-epsilon data from inlet velocity.
@@ -306,16 +338,16 @@ class KEpsilonINS(INS):
             self.IC.components[self.model_components_ic['epsilon']].Set(
                 epsilon_value)
 
+    def _floored_turbulence(self):
+        return Max(self._k_cell, self.k_floor), Max(self._epsilon_cell, self.epsilon_floor)
+
     def _regularized_turbulence(self, time_step: int):
         """Floor-bounded k and epsilon, for use in ratios like k**2/epsilon.
 
         Guards against division by zero and negative coefficients during
         nonlinear iterations. Does not modify the stored ``UIter`` fields.
         """
-        comp = self.model_components
-        k_safe = Max(self._k_cell, ngs.CoefficientFunction(self.k_floor))
-        epsilon_safe = Max(
-            self._epsilon_cell, ngs.CoefficientFunction(self.epsilon_floor))
+        k_safe, epsilon_safe = self._floored_turbulence()
         # epsilon >= C_mu k**2 / (max_viscosity_ratio * nu), tied to local k so
         # C_mu k**2/epsilon stays under the ratio by construction. A scalar
         # limiter bound can't express this, so it's applied here instead.
@@ -385,6 +417,14 @@ class KEpsilonINS(INS):
     def _get_effective_viscosity(self, time_step: int):
         return self.kv[time_step] + self._get_turbulent_viscosity(time_step)
 
+    # A quadratic eddy viscosity raises the degree of the volume stress integrand by two.
+    _viscous_dx = ngs.dx(bonus_intorder=2)
+
+    @staticmethod
+    def _stress_gradient(gradient):
+        """Use the symmetric strain in both RANS momentum and production."""
+        return gradient + gradient.trans
+
     def _epsilon_trust(self):
         """Smooth 0..1 weight that vanishes as epsilon nears its floor (a clamped
         undershoot there, not a physical state). Healthy cells get weight ~1.
@@ -393,16 +433,13 @@ class KEpsilonINS(INS):
         epsilon_raw = self._epsilon_cell
         return epsilon_raw / (epsilon_raw + 100.0 * self.epsilon_floor)
 
-    def _epsilon_k_ratio(self, k, epsilon):
-        """Smooth, upper-bounded epsilon/k reaction coefficient.
-
-        Raw epsilon/k diverges as k -> 0; this form tends to max_epsilon_k_ratio
-        instead. The trust weight also removes the artificial O(1) sink that
-        forms where both k and epsilon sit at their floors.
-        """
-        ratio = epsilon / (k + epsilon / self.max_epsilon_k_ratio)
-        if self._bounded:
-            ratio = ratio * self._epsilon_trust()
+    def _epsilon_k_ratio(self):
+        """Lagged reaction rate epsilon/k from the floored fields, uncapped."""
+        k, epsilon = self._floored_turbulence()
+        ratio = epsilon / k
+        if self._integrated_wall:
+            ratio = ngs.IfPos(self._wallf.near_wall_mask() - 0.5,
+                              self._wallf.layer_epsilon_k_ratio(), ratio)
         return ratio
 
     def _limit_production(self, production, epsilon):
@@ -416,6 +453,17 @@ class KEpsilonINS(INS):
         strain = 0.5 * (ngs.grad(velocity) + ngs.grad(velocity).trans)
         production = 2.0 * nu_t * ngs.InnerProduct(strain, strain)
         production = ngs.IfPos(production, production, 0.0)
+
+        if self._integrated_wall:
+            # nu_t in a wall cell only carries the wall stress; the resolved
+            # gradient is a layer average, so nu_t S^2 also counts the mean-flow
+            # energy lost directly to molecular viscosity. Use stress * log-law
+            # shear instead.
+            stress = (self._get_effective_viscosity(time_step)
+                      * self._strain_magnitude())
+            wall_mask = self._wallf.near_wall_mask()
+            production = (wall_mask * stress * self._wallf.layer_shear_rate()
+                          + (1.0 - wall_mask) * production)
 
         if self.production_limiter:
             _, epsilon = self._regularized_turbulence(time_step)
@@ -478,6 +526,47 @@ class KEpsilonINS(INS):
 
         return form
 
+    #: Dominance of the wall-cell epsilon constraint over the transport terms.
+    _WALL_EPSILON_WEIGHT = 1e6
+
+    def _wall_epsilon_constraint(self, dt: Parameter):
+        """Weight that fixes epsilon in wall cells, scaled by the local rates.
+
+        Uses lagged fields only, so both sides of the equation see one weight.
+        """
+        diffusivity = (self.kv[0] + self._get_turbulent_viscosity(0)
+                       / self.sigma_epsilon)
+        h = ngs.specialcf.mesh_size
+        velocity = self.UIter.components[self.model_components['u']]
+        rate = (self._epsilon_k_ratio() + diffusivity / h ** 2
+                + ngs.Norm(velocity) / h)
+        return (self._WALL_EPSILON_WEIGHT * self._wallf.near_wall_mask()
+                * (1.0 + dt * rate))
+
+    def construct_bilinear_time_coefficient(
+            self, U: List[ProxyFunction], V: List[ProxyFunction],
+            dt: Parameter, time_step: int) -> List[BilinearForm]:
+        forms = super().construct_bilinear_time_coefficient(U, V, dt, time_step)
+        if self._integrated_wall:
+            # Fully implicit: a stiff constraint oscillates if a scheme averages it.
+            index = self.model_components['epsilon']
+            forms[0] += (self._wall_epsilon_constraint(dt)
+                         * U[index] * V[index] * ngs.dx)
+        return forms
+
+    def _wall_drag(self, u, v, dt: Parameter, time_step: int):
+        """Swap the weak tangential no-slip terms for wall drag in log-layer cells.
+
+        HDiv velocity already satisfies u.n = 0 on the wall strongly.
+        """
+        n = self._normal
+        nu = self._get_effective_viscosity(time_step)
+        stress = self._stress_gradient
+        return (dt * self._wallf.layer_log_mask() * (
+            (self._wallf.layer_drag() - nu * self._penalty) * (u * v)
+            + nu * ((stress(ngs.Grad(u)) * n) * v + (stress(ngs.Grad(v)) * n) * u)
+        ) * self._ds(self.wall_boundary))
+
     def construct_bilinear_time_ODE(
             self, U: Union[List[ProxyFunction], List[GridFunction]],
             V: List[ProxyFunction], dt: Parameter = Parameter(1.0),
@@ -493,8 +582,10 @@ class KEpsilonINS(INS):
 
         d_k = self.kv[time_step] + nu_t / self.sigma_k
         d_epsilon = self.kv[time_step] + nu_t / self.sigma_epsilon
-        k_previous, epsilon_previous = self._regularized_turbulence(time_step)
         form = forms[0]
+        if self._integrated_wall:
+            form += self._wall_drag(
+                U[comp['u']], V[comp['u']], dt, time_step)
         form = self._add_scalar_transport(
             form, k, zeta, wind, d_k,
             self.dirichlet_names.get('k', ''), self._neumann_markers('k'), dt)
@@ -505,10 +596,9 @@ class KEpsilonINS(INS):
         # Sink terms go on the implicit side with lagged coefficients only
         # (standard segregated k-epsilon linearization); on the RHS they make
         # the Picard iteration unstable when k or epsilon changes rapidly.
-        epsilon_k_ratio = self._epsilon_k_ratio(k_previous, epsilon_previous)
+        epsilon_k_ratio = self._epsilon_k_ratio()
         form += dt * epsilon_k_ratio * k * zeta * ngs.dx
-        form += dt * self.C_2 * (
-            epsilon_k_ratio) * epsilon * psi * ngs.dx
+        form += dt * self.C_2 * epsilon_k_ratio * epsilon * psi * ngs.dx
         forms[0] = form
         return forms
 
@@ -520,7 +610,6 @@ class KEpsilonINS(INS):
         zeta = V[comp['k']]
         psi = V[comp['epsilon']]
         wind = self._get_wind(gfu_0, time_step)
-        k, epsilon = self._regularized_turbulence(time_step)
         nu_t = self._get_turbulent_viscosity(time_step)
         production = self._production(time_step)
         form = forms[0]
@@ -532,9 +621,12 @@ class KEpsilonINS(INS):
             production + source_k
         ) * zeta * ngs.dx
         form += dt * (
-            self.C_1 * self._epsilon_k_ratio(k, epsilon) * production
+            self.C_1 * self._epsilon_k_ratio() * production
             + source_epsilon
         ) * psi * ngs.dx
+        if self._integrated_wall:
+            form += (self._wall_epsilon_constraint(dt)
+                     * self._wallf.layer_epsilon() * psi * ngs.dx)
 
         if self.DG:
             n = self._normal
@@ -558,6 +650,7 @@ class KEpsilonINS(INS):
             if self._wallf is not None:
                 # Impose the wall-law epsilon through the same weak DG/Nitsche
                 # terms as configured Dirichlet data, using Picard-lagged k.
+                k, _ = self._floored_turbulence()
                 value = self._wallf.epsilon_wall_cell(k)
                 wind_n = wind * n
                 form += -dt * psi * (

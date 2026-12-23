@@ -12,7 +12,7 @@ import pytest
 from netgen.csg import unit_cube
 from ngsolve.meshes import MakeStructured2DMesh, MakeStructured3DMesh
 
-from opencmp.helpers.wall_func import KEpsilonWallFunction
+from opencmp.helpers.wall_func import KEpsilonWallFunction, wall_distance
 
 SQUARE = 'pytests/mesh_files/unit_square_coarse.vol'
 CHANNEL = 'pytests/mesh_files/channel_3bcs.vol'
@@ -520,3 +520,114 @@ def test_non_simplicial_meshes_are_refused(mesh_factory, kind):
     mesh = mesh_factory()
     with pytest.raises(NotImplementedError, match=kind):
         build(mesh, 'bottom')
+
+
+# ----------------------------------------------------------------------
+# Wall-distance convergence
+# ----------------------------------------------------------------------
+
+def test_wall_distance_recovers_when_the_direct_solve_fails(monkeypatch):
+    mesh = MakeStructured2DMesh(quads=False, nx=4, ny=4)
+    expected = wall_distance(mesh, 'bottom')
+    newton, calls = ngs.solvers.Newton, []
+
+    def fail_first(form, y, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            y.vec[:] = 1e3
+            return -1, 100
+        return newton(form, y, **kwargs)
+
+    monkeypatch.setattr(ngs.solvers, 'Newton', fail_first)
+    recovered = wall_distance(mesh, 'bottom')
+    assert len(calls) == 6
+    assert np.array(recovered.vec) == pytest.approx(np.array(expected.vec), abs=1e-8)
+
+
+def test_wall_distance_raises_instead_of_returning_an_unconverged_field(monkeypatch):
+    mesh = MakeStructured2DMesh(quads=False, nx=2, ny=2)
+    monkeypatch.setattr(ngs.solvers, 'Newton', lambda *_args, **_kwargs: (-1, 100))
+    with pytest.raises(RuntimeError, match='did not converge'):
+        wall_distance(mesh, 'bottom')
+
+
+# ----------------------------------------------------------------------
+# Integrated wall layer
+# ----------------------------------------------------------------------
+
+LAYER_HEIGHT = 0.2
+
+
+def integrated_layer(y_plus):
+    """Integrated treatment with the outer edge of every wall layer at y_plus."""
+    mesh = MakeStructured2DMesh(quads=False, nx=4, ny=5)
+    wf = KEpsilonWallFunction(mesh, nu=NU, C_mu=0.09, kappa=0.41, E_log=E_LOG,
+                              wall_boundary='bottom', integrated=True)
+    u_tau = y_plus * NU / LAYER_HEIGHT
+    wf.update(ngs.CoefficientFunction(u_tau ** 2 / 0.09 ** 0.5))
+    marked = wf.mask.vec.FV().NumPy() > 0.5
+
+    def value(cf):
+        field = ngs.GridFunction(wf._fes0)
+        field.Set(cf)
+        values = field.vec.FV().NumPy()[marked]
+        assert np.ptp(values) <= 1e-8 * max(1e-30, abs(values).max())
+        return values.mean()
+
+    return wf, u_tau, value
+
+
+def test_layer_height_is_the_first_row_height():
+    wf, _, _ = integrated_layer(100.0)
+    marked = wf.mask.vec.FV().NumPy() > 0.5
+    assert wf._layer_height.vec.FV().NumPy()[marked] == pytest.approx(LAYER_HEIGHT)
+
+
+def test_tet_layer_height_is_the_altitude_over_the_wall_face():
+    mesh = MakeStructured3DMesh(hexes=False, nx=3, ny=3, nz=4)
+    wall = next(e.mat for e in mesh.Elements(ngs.BND)
+                if all(abs(mesh.vertices[v.nr].point[2]) < 1e-12 for v in e.vertices))
+    wf = build(mesh, wall)
+    assert wf._layer_height.vec.FV().NumPy()[wf._marked] == pytest.approx(0.25)
+
+
+@pytest.mark.parametrize('y_plus', [20.0, 100.0, 400.0])
+def test_linear_layer_matches_the_wall_law_edge_speed_flux_and_stress(y_plus):
+    wf, u_tau, value = integrated_layer(y_plus)
+    cut = wf.YPLUS_VISCOUS
+    drop = value(wf._layer_velocity_drop())
+    edge = np.log(E_LOG * y_plus) / 0.41
+    y = np.linspace(cut, y_plus, 200001)
+    mean = (cut ** 2 / 2 + np.trapezoid(np.log(E_LOG * y) / 0.41, y)) / y_plus
+
+    # The viscous and log laws meet near, not exactly at, y+ = 11.25.
+    viscous_gap = cut * abs(cut - np.log(E_LOG * cut) / 0.41) / y_plus
+    assert edge - drop / 2 == pytest.approx(mean, abs=viscous_gap + 1e-6)
+    stress = (NU + value(wf.layer_viscosity())) * drop * u_tau / LAYER_HEIGHT
+    assert stress == pytest.approx(u_tau ** 2)
+    slip = (edge - drop) * u_tau
+    assert value(wf.layer_drag()) * slip == pytest.approx(u_tau ** 2)
+
+
+def test_layer_production_balances_dissipation_at_the_wall_stress():
+    wf, u_tau, value = integrated_layer(100.0)
+    k = u_tau ** 2 / 0.09 ** 0.5
+    production = u_tau ** 2 * value(wf.layer_shear_rate())
+    y = np.geomspace(wf.YPLUS_VISCOUS, 100.0, 20001) * NU / u_tau
+    assert production == pytest.approx(
+        np.trapezoid(u_tau ** 3 / (0.41 * y), y) / LAYER_HEIGHT, rel=1e-6)
+    assert value(wf.layer_epsilon_k_ratio()) * k == pytest.approx(production)
+    assert value(wf.layer_epsilon()) == pytest.approx(u_tau ** 3 / (0.41 * LAYER_HEIGHT))
+
+
+def test_sublayer_cells_keep_no_slip_and_have_no_turbulence_source():
+    wf, _, value = integrated_layer(5.0)
+    for cf in (wf.layer_viscosity(), wf.layer_shear_rate(), wf.layer_drag(),
+               wf.layer_log_mask()):
+        assert value(cf) == pytest.approx(0.0, abs=1e-12)
+
+
+def test_integrated_layer_requires_the_k_based_friction_velocity():
+    mesh = MakeStructured2DMesh(quads=False, nx=2, ny=2)
+    with pytest.raises(ValueError, match='u_tau_method'):
+        build(mesh, 'bottom', u_tau_method=1, integrated=True)

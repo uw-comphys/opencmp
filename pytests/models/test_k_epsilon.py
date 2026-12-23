@@ -112,17 +112,22 @@ def test_epsilon_bound_caps_the_eddy_viscosity_ratio() -> None:
     assert ngs.Integrate(epsilon, mesh) == pytest.approx(3e-3, rel=1e-9)
 
 
-def test_epsilon_k_ratio_is_smoothly_bounded() -> None:
+def test_reaction_rate_is_the_floored_epsilon_k_ratio() -> None:
+    mesh = ngs.Mesh(unit_square.GenerateMesh(maxh=1))
+    model = _turbulence_stub(0.5, 0.01)
+    model._bounded = True
+    assert ngs.Integrate(model._epsilon_k_ratio(), mesh) == pytest.approx(0.02)
+
+    model._k_cell = ngs.CoefficientFunction(0.0)
+    assert ngs.Integrate(model._epsilon_k_ratio(), mesh) == pytest.approx(0.01 / model.k_floor)
+
+
+def test_removed_epsilon_k_cap_is_rejected() -> None:
     model = object.__new__(KEpsilonINS)
-    model.max_epsilon_k_ratio = 10.0
-    model._bounded = False
-
-    regular = model._epsilon_k_ratio(1.0, 0.1)
-    floor_state = model._epsilon_k_ratio(1e-8, 1e-4)
-
-    assert regular == pytest.approx(0.1 / 1.01)
-    assert floor_state < 10.0
-    assert floor_state == pytest.approx(1e-4 / 1.001e-5)
+    model.model_functions = SimpleNamespace(
+        model_parameters_dict={'max_epsilon_k_ratio': {'all': [10.0]}})
+    with pytest.raises(ValueError, match='max_epsilon_k_ratio has been removed'):
+        model._set_model_parameters()
 
 
 def test_ins_viscosity_hook_preserves_laminar_behavior() -> None:
@@ -353,3 +358,44 @@ def test_realizability_bound_is_inactive_when_bulk_nu_t_is_small() -> None:
     nu_t = ngs.Integrate(model._build_turbulent_viscosity(0), mesh) / area
 
     assert nu_t == pytest.approx(0.09 * k_value ** 2 / epsilon_value, rel=1e-6)
+
+
+def test_variable_viscosity_momentum_balance() -> None:
+    """For u=(y,0) and nu_eff=1+x² the symmetric stress has divergence (0,2x)."""
+    mesh = ngs.Mesh(unit_square.GenerateMesh(maxh=0.5))
+    velocity = ngs.HDiv(mesh, order=2, dgjumps=True)
+    fes = ngs.FESpace([velocity, ngs.L2(mesh, order=1)], dgjumps=True)
+    exact = ngs.GridFunction(fes)
+    u = ngs.CoefficientFunction((ngs.y, 0.0))
+    exact.components[0].Set(u)
+
+    model = object.__new__(KEpsilonINS)
+    model.mesh = mesh
+    model.model_components = {'u': 0, 'p': 1}
+    model.linearize = 'Oseen'
+    model.W = [ngs.GridFunction(velocity)]
+    model.DG = True
+    model.nu = 40.0
+    model.kv = [1.0]
+    nu_t = ngs.GridFunction(ngs.L2(mesh, order=2))
+    nu_t.Set(ngs.x**2)
+    model._turbulent_viscosity = [nu_t]
+    model.f = {'u': [ngs.CoefficientFunction((0.0, -2.0 * ngs.x))]}
+    model.dirichlet_names = {'u': '.*'}
+    model.BC = {'dirichlet': {'u': {'.*': [u]}}}
+
+    # Isolate the momentum block with frozen viscosity and zero convection.
+    U, V = fes.TnT()
+    dt = ngs.Parameter(1.0)
+    a = ngs.BilinearForm(fes)
+    a += INS.construct_bilinear_time_ODE(model, U, V, dt, 0)[0]
+    a += INS.construct_bilinear_time_coefficient(model, U, V, dt, 0)[0]
+    rhs = ngs.LinearForm(fes)
+    rhs += INS.construct_linear(model, V, None, dt, 0)[0]
+    a.Assemble()
+    rhs.Assemble()
+    residual = rhs.vec.CreateVector()
+    residual.data = rhs.vec - a.mat * exact.vec
+    assert residual.Norm() < 1e-10
+    residual.data = rhs.vec - a.mat.T * exact.vec
+    assert residual.Norm() < 1e-10
