@@ -37,7 +37,7 @@ class BCFunctions(ConfigFunctions):
         # (``u_d = wall|bottom``) instead of the parser's ``marker -> value``.
         marker_only_types = ({'SLIP', 'ZERO_STRESS', 'ZERO_GRADIENT', 'ZERO_BACKFLOW'}
                              & set(bc_types))
-        self.bc_dict, self.bc_re_parse_dict = self.config.get_three_level_dict(self.import_dir, None, self.t_param,
+        self.bc_dict, self.bc_re_parse_dict = self.config.get_three_level_dict(self.import_dir, mesh, self.t_param,
                                                                                new_variables,
                                                                                white_list=[bc_type for bc_type in bc_types
                                                                                            if bc_type not in marker_only_types],

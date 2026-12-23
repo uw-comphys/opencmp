@@ -100,6 +100,13 @@ class INS(Model):
         """
         return self.kv[time_step]
 
+    _viscous_dx = dx
+
+    @staticmethod
+    def _stress_gradient(gradient):
+        """Map a velocity gradient to the viscous flux per unit viscosity."""
+        return gradient
+
     def _construct_fes(self) -> FESpace:
         return FESpace(self._construct_fes_helper(), dgjumps=self.DG)
 
@@ -197,7 +204,8 @@ class INS(Model):
         v = V[self.model_components['u']]
 
         # Domain integrals. Newtonian Stress
-        a = dt * (kv * InnerProduct(Grad(u), Grad(v))) * dx
+        stress_u = self._stress_gradient(Grad(u))
+        a = dt * kv * InnerProduct(stress_u, Grad(v)) * self._viscous_dx
 
         if self.linearize == 'Oseen':
             # Linearized convection term.
@@ -208,8 +216,8 @@ class INS(Model):
             if self.dirichlet_names.get('u', None) is not None:
                 a += dt * (
                         kv * alpha * u * v  # 1/2 of penalty term for u=g on 𝚪_D from ∇u^
-                        - kv * InnerProduct(Grad(u), OuterProduct(v, n))  # ∇u^ = ∇u
-                        - kv * InnerProduct(Grad(v), OuterProduct(u, n))  # 1/2 of penalty for u=g on 𝚪_D
+                        - kv * InnerProduct(stress_u, OuterProduct(v, n))
+                        - kv * InnerProduct(self._stress_gradient(Grad(v)), OuterProduct(u, n))  # 1/2 of penalty for u=g on 𝚪_D
                 ) * self._ds(self.dirichlet_names['u'])
 
                 if self.linearize == 'Oseen':
@@ -258,10 +266,10 @@ class INS(Model):
             jump_u = jump(u)
             facet_kv = ngsolve.CoefficientFunction(kv)
             avg_kv = avg(facet_kv)
-            avg_grad_u = weighted_grad_avg(u, facet_kv)
+            avg_grad_u = self._stress_gradient(weighted_grad_avg(u, facet_kv))
 
             jump_v = jump(v)
-            avg_grad_v = weighted_grad_avg(v, facet_kv)
+            avg_grad_v = self._stress_gradient(weighted_grad_avg(v, facet_kv))
 
             # Penalty for discontinuities
             # TODO: Why are these in here?
@@ -302,7 +310,7 @@ class INS(Model):
                 g = self.BC['dirichlet']['u'][marker][time_step]
                 L += dt * (
                         kv * alpha * g * v  # 1/2 of penalty for u=g from ∇u^ on 𝚪_D
-                        - kv * InnerProduct(Grad(v), OuterProduct(g, n))  # 1/2 of penalty for u=g
+                        - kv * InnerProduct(self._stress_gradient(Grad(v)), OuterProduct(g, n))  # 1/2 of penalty for u=g
                 ) * self._ds(marker)
 
                 if self.linearize == 'Oseen':

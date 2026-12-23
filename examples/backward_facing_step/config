@@ -7,7 +7,7 @@ elements = u       -> HDiv
            p       -> L2
            k       -> L2
            epsilon -> L2
-interpolant_order = 3
+interpolant_order = 2
 
 [DG]
 DG = True
@@ -20,27 +20,23 @@ linearization_method = Oseen
 nonlinear_solver = NoMixing
 nonlinear_tolerance = relative -> 1e-4
                       absolute -> 1e-4
-nonlinear_max_iterations = 200
-relaxation_factors = 0.5, 0.5, 0.3, 0.3
-
+nonlinear_max_iterations = 300
+relaxation_factors = 0.5, 0.5, 0.12, 0.26
 
 [TRANSIENT]
 transient = False
 
-
 [VISUALIZATION]
 save_to_file = True
 save_type = .vtu
-subdivision = 3
-
+subdivision = 2
 
 [OTHER]
 model = KEpsilonINS
 run_dir = .
-num_threads = 6
+num_threads = 2
 
-; Optional k-epsilon switches 
+; k-epsilon wall treatment
 wall_function = True
 wall_boundary = wall
-production_limiter = True
-auto_turbulence_inlet = inlet
+wall_treatment = integrated
