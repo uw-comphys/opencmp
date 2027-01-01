@@ -664,10 +664,13 @@ class TwoFluidModel(Model):
             vm_flux_difference = (ngs.OuterProduct(ud, wd)
                                   - ngs.OuterProduct(uc, wc))
             a += (dt * -(vm_flux_difference.trans * grad_VM_c) * vc) * ngs.dx
-            a += (dt * VM_c * ngs.InnerProduct(ngs.OuterProduct(jump(vc), n),
-                                                self._NF_UDS_mom(ud, wd))) * ngs.dx(skeleton=True)
-            a += (dt * -VM_c * ngs.InnerProduct(ngs.OuterProduct(jump(vc), n),
-                                                  self._NF_UDS_mom(uc, wc))) * ngs.dx(skeleton=True)
+            # VM_c can be discontinuous, so the facet terms need the jump of VM_c*vc.
+            VM_c_other = -(1 - Ac.Other()) / Ac.Other() * C_VM
+            jump_VM_vc = VM_c * vc - VM_c_other * vc.Other()
+            a += (dt * ngs.InnerProduct(ngs.OuterProduct(jump_VM_vc, n),
+                                        self._NF_UDS_mom(ud, wd))) * ngs.dx(skeleton=True)
+            a += (dt * -ngs.InnerProduct(ngs.OuterProduct(jump_VM_vc, n),
+                                         self._NF_UDS_mom(uc, wc))) * ngs.dx(skeleton=True)
             if ud_d_reg:
                 a += (dt * VM_c * ngs.InnerProduct(ngs.OuterProduct(vc, n),
                                                     self._NF_UDS_mom(ud, wd, 'Dirichlet', True))) \

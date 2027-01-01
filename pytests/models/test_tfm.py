@@ -3,7 +3,9 @@ import math
 import re
 
 import ngsolve as ngs
+import numpy as np
 import pytest
+from netgen.csg import unit_cube
 from netgen.geom2d import unit_square
 
 from opencmp.config_functions import ConfigParser
@@ -48,6 +50,50 @@ def _injection_test_model() -> TwoFluidModel:
     model.injection_region = '.*'
     model.inj_velocity = 2.0
     return model
+
+
+def _advection_test_model(dim: int) -> TwoFluidModel:
+    """Two-fluid model with convection only; the tests switch the virtual mass on."""
+    model = _injection_test_model()
+    model.injection_switch = False
+    model.mesh = ngs.Mesh(unit_square.GenerateMesh(maxh=0.25) if dim == 2
+                          else unit_cube.GenerateMesh(maxh=0.35))
+    model.fes = ngs.FESpace([
+        ngs.HDiv(model.mesh, order=2, dgjumps=True),
+        ngs.HDiv(model.mesh, order=2, dgjumps=True),
+        ngs.L2(model.mesh, order=1, dgjumps=True),
+        ngs.L2(model.mesh, order=1, dgjumps=True),
+    ], dgjumps=True)
+    model.UIter = ngs.GridFunction(model.fes)
+    model.n = ngs.specialcf.normal(dim)
+    model.IM = ngs.Id(dim)
+    model.gravity = ngs.CoefficientFunction((0.0,) * dim)
+    model.rho_c = [1.0]
+    model.rho_d = [0.5]
+    model.C_VM = [0.5]
+    return model
+
+
+def _spatial_operator(model: TwoFluidModel, state) -> np.ndarray:
+    """Apply the operator linearized about UIter to state."""
+    a = ngs.BilinearForm(model.fes)
+    a += model.construct_bilinear_time_ODE(
+        model.fes.TrialFunction(), model.fes.TestFunction(), ngs.Parameter(1.0), 0)[0]
+    a.Assemble()
+    return (a.mat * state.vec).Evaluate().FV().NumPy().copy()
+
+
+def _interior_dofs(model: TwoFluidModel, component: int) -> np.ndarray:
+    """Dofs of a component whose test functions vanish on all boundary elements."""
+    boundary_vertices = {v for el in model.mesh.Elements(ngs.BND) for v in el.vertices}
+    interior = np.zeros(model.fes.ndof, dtype=bool)
+    dofs = model.fes.Range(component)
+    interior[dofs.start:dofs.stop] = True
+    for el in model.mesh.Elements(ngs.VOL):
+        if boundary_vertices.intersection(el.vertices):
+            interior[[dof for dof in model.fes.GetDofNrs(el) if dof >= 0]] = False
+    assert interior.any()
+    return interior
 
 
 def _boundary_trace_integral(mesh, expression) -> float:
@@ -320,3 +366,33 @@ def test_picard_rejects_nonfinite_solution() -> None:
     gfu = ngs.GridFunction(model.fes)
     gfu.vec.data = model.IC.vec
     assert not model.solve_single_step([Form()], [Form()], [None], gfu)
+
+
+@pytest.mark.parametrize('dim', [2, 3])
+@pytest.mark.parametrize('moving_phase', ['u_c', 'u_d'])
+def test_virtual_mass_vanishes_for_uniform_flow_and_discontinuous_fraction(
+        dim: int, moving_phase: str) -> None:
+    # Nothing accelerates, so the virtual mass must not act on any test function.
+    # Each phase has its own facet flux, so only one of them moves at a time.
+    model = _advection_test_model(dim)
+    fraction = ngs.GridFunction(ngs.L2(model.mesh, order=0))
+    fraction.vec.FV().NumPy()[:] = np.random.default_rng(1).uniform(0.6, 0.95, model.mesh.ne)
+    velocity = model.UIter.components[model.model_components[moving_phase]]
+    velocity.Set(ngs.CoefficientFunction((0.4, 0.3, -0.2)[:dim]))
+    model.UIter.components[3].Set(fraction)
+
+    without = _spatial_operator(model, model.UIter)
+    model.VM_switch = True
+    virtual_mass = _spatial_operator(model, model.UIter) - without
+
+    # Size of the terms that must cancel: the volume term alone.
+    vc = model.fes.TestFunction()[0]
+    ac = model.UIter.components[3]
+    volume = ngs.LinearForm(model.fes)
+    volume += 0.5 * (1 - ac) / ac * ngs.InnerProduct(
+        ngs.Grad(vc), ngs.OuterProduct(velocity, velocity)) * ngs.dx
+    volume.Assemble()
+
+    interior = _interior_dofs(model, 0)
+    scale = np.abs(volume.vec.FV().NumPy()[interior]).max()
+    assert np.abs(virtual_mass[interior]).max() < 1e-12 * scale
