@@ -396,3 +396,49 @@ def test_virtual_mass_vanishes_for_uniform_flow_and_discontinuous_fraction(
     interior = _interior_dofs(model, 0)
     scale = np.abs(volume.vec.FV().NumPy()[interior]).max()
     assert np.abs(virtual_mass[interior]).max() < 1e-12 * scale
+
+
+def _polynomial_flow(dim: int, seed: int):
+    """Random linear velocity and, written out, its derivatives du_i/dx_j."""
+    rng = np.random.default_rng(seed)
+    value, slope = rng.uniform(-1.0, 1.0, dim), rng.uniform(-1.0, 1.0, (dim, dim))
+    x = (ngs.x, ngs.y, ngs.z)[:dim]
+    return [float(value[i]) + sum(float(slope[i, j]) * x[j] for j in range(dim))
+            for i in range(dim)], slope
+
+
+@pytest.mark.parametrize('dim', [2, 3])
+@pytest.mark.parametrize('virtual_mass', [False, True])
+def test_linearized_advection_matches_strong_form(dim: int, virtual_mass: bool) -> None:
+    # (w.grad)u must also be recovered while the velocity u differs from the
+    # Picard iterate w, as it does before convergence.
+    model = _advection_test_model(dim)
+    model.VM_switch = virtual_mass
+    fraction = 0.8 + 0.02 * ngs.x - 0.03 * ngs.y
+    model.UIter.components[3].Set(fraction)
+    state = ngs.GridFunction(model.fes)
+    acceleration = []
+    for phase in range(2):
+        w, _ = _polynomial_flow(dim, seed=10 + phase)
+        u, slope = _polynomial_flow(dim, seed=20 + phase)
+        model.UIter.components[phase].Set(ngs.CoefficientFunction(tuple(w)))
+        state.components[phase].Set(ngs.CoefficientFunction(tuple(u)))
+        acceleration.append(ngs.CoefficientFunction(tuple(
+            sum(float(slope[i, j]) * w[j] for j in range(dim)) for i in range(dim))))
+
+    relative = acceleration[1] - acceleration[0]
+    C_VM = model.C_VM[0] if virtual_mass else 0.0
+    expected = [acceleration[0] - C_VM * (1 - fraction) / fraction * relative,
+                acceleration[1] + C_VM * model.rho_c[0] / model.rho_d[0] * relative]
+
+    operator = _spatial_operator(model, state)
+    V = model.fes.TestFunction()
+    for phase in range(2):
+        strong = ngs.LinearForm(model.fes)
+        strong += ngs.InnerProduct(expected[phase], V[phase]) * ngs.dx(bonus_intorder=4)
+        strong.Assemble()
+        strong = strong.vec.FV().NumPy()
+        interior = _interior_dofs(model, phase)
+        error = np.abs(operator - strong)[interior].max()
+        # Not exact: 1/alpha_c is rational and the facet rule does not resolve VM_c.
+        assert error < 1e-4 * np.abs(strong[interior]).max()
