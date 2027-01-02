@@ -522,7 +522,7 @@ class TwoFluidModel(Model):
 
             # Advection — bulk (Picard-linearised convection)
             a += (dt * -ngs.div(w_pi) * u_tr * v_ts) * ngs.dx
-            a += (dt * -ngs.InnerProduct(ngs.grad(v_ts), ngs.OuterProduct(u_tr, w_pi))) * ngs.dx
+            a += (dt * -ngs.InnerProduct(ngs.Grad(v_ts), ngs.OuterProduct(u_tr, w_pi))) * ngs.dx
 
             # Pressure (shared mixture pressure p)
             a += (dt * -p / rho * ngs.div(v_ts)) * ngs.dx
@@ -632,8 +632,8 @@ class TwoFluidModel(Model):
             VM_c = -Ad / Ac * C_VM                # phase-c coefficient (negative)
 
             # Spatial VM terms (dt-scaled), phase d
-            a += (dt * VM_d * (-ngs.InnerProduct(ngs.grad(vd), ngs.OuterProduct(ud, wd))
-                               + ngs.InnerProduct(ngs.grad(vd), ngs.OuterProduct(uc, wc))
+            a += (dt * VM_d * (-ngs.InnerProduct(ngs.Grad(vd), ngs.OuterProduct(ud, wd))
+                               + ngs.InnerProduct(ngs.Grad(vd), ngs.OuterProduct(uc, wc))
                                + (-ngs.div(wd)*ud*vd + ngs.div(wc)*uc*vd))) * ngs.dx
             a += (dt * VM_d * ngs.InnerProduct(ngs.OuterProduct(jump(vd), n),
                                                 self._NF_UDS_mom(ud, wd))) * ngs.dx(skeleton=True)
@@ -657,17 +657,20 @@ class TwoFluidModel(Model):
                      * self._ds(uc_n_reg)
 
             # Spatial VM terms (dt-scaled), phase c
-            a += (dt * VM_c * (-ngs.InnerProduct(ngs.grad(vc), ngs.OuterProduct(ud, wd))
-                               + ngs.InnerProduct(ngs.grad(vc), ngs.OuterProduct(uc, wc))
+            a += (dt * VM_c * (-ngs.InnerProduct(ngs.Grad(vc), ngs.OuterProduct(ud, wd))
+                               + ngs.InnerProduct(ngs.Grad(vc), ngs.OuterProduct(uc, wc))
                                + (-ngs.div(wd)*ud*vc + ngs.div(wc)*uc*vc))) * ngs.dx
             grad_VM_c = C_VM * ngs.grad(Ac) / (Ac**2)
             vm_flux_difference = (ngs.OuterProduct(ud, wd)
                                   - ngs.OuterProduct(uc, wc))
-            a += (dt * -(vm_flux_difference.trans * grad_VM_c) * vc) * ngs.dx
-            a += (dt * VM_c * ngs.InnerProduct(ngs.OuterProduct(jump(vc), n),
-                                                self._NF_UDS_mom(ud, wd))) * ngs.dx(skeleton=True)
-            a += (dt * -VM_c * ngs.InnerProduct(ngs.OuterProduct(jump(vc), n),
-                                                  self._NF_UDS_mom(uc, wc))) * ngs.dx(skeleton=True)
+            a += (dt * -(vm_flux_difference * grad_VM_c) * vc) * ngs.dx
+            # VM_c can be discontinuous, so the facet terms need the jump of VM_c*vc.
+            VM_c_other = -(1 - Ac.Other()) / Ac.Other() * C_VM
+            jump_VM_vc = VM_c * vc - VM_c_other * vc.Other()
+            a += (dt * ngs.InnerProduct(ngs.OuterProduct(jump_VM_vc, n),
+                                        self._NF_UDS_mom(ud, wd))) * ngs.dx(skeleton=True)
+            a += (dt * -ngs.InnerProduct(ngs.OuterProduct(jump_VM_vc, n),
+                                         self._NF_UDS_mom(uc, wc))) * ngs.dx(skeleton=True)
             if ud_d_reg:
                 a += (dt * VM_c * ngs.InnerProduct(ngs.OuterProduct(vc, n),
                                                     self._NF_UDS_mom(ud, wd, 'Dirichlet', True))) \

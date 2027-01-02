@@ -3,8 +3,10 @@ import math
 import re
 
 import ngsolve as ngs
+import numpy as np
 import pytest
 from netgen.geom2d import unit_square
+from ngsolve.meshes import MakeStructured3DMesh
 
 from opencmp.config_functions import ConfigParser
 from opencmp.config_functions.boundary_conditions import BCFunctions
@@ -48,6 +50,52 @@ def _injection_test_model() -> TwoFluidModel:
     model.injection_region = '.*'
     model.inj_velocity = 2.0
     return model
+
+
+def _advection_test_model(dim: int) -> TwoFluidModel:
+    """Two-fluid model with convection only; the tests switch the virtual mass on."""
+    model = _injection_test_model()
+    model.injection_switch = False
+    # Netgen keeps the last generated geometry and would move the points of meshes
+    # refined by later tests onto it, so the 3D mesh is built without one.
+    model.mesh = (ngs.Mesh(unit_square.GenerateMesh(maxh=0.25)) if dim == 2
+                  else MakeStructured3DMesh(hexes=False, nx=3))
+    model.fes = ngs.FESpace([
+        ngs.HDiv(model.mesh, order=2, dgjumps=True),
+        ngs.HDiv(model.mesh, order=2, dgjumps=True),
+        ngs.L2(model.mesh, order=1, dgjumps=True),
+        ngs.L2(model.mesh, order=1, dgjumps=True),
+    ], dgjumps=True)
+    model.UIter = ngs.GridFunction(model.fes)
+    model.n = ngs.specialcf.normal(dim)
+    model.IM = ngs.Id(dim)
+    model.gravity = ngs.CoefficientFunction((0.0,) * dim)
+    model.rho_c = [1.0]
+    model.rho_d = [0.5]
+    model.C_VM = [0.5]
+    return model
+
+
+def _spatial_operator(model: TwoFluidModel, state) -> np.ndarray:
+    """Apply the operator linearized about UIter to state."""
+    a = ngs.BilinearForm(model.fes)
+    a += model.construct_bilinear_time_ODE(
+        model.fes.TrialFunction(), model.fes.TestFunction(), ngs.Parameter(1.0), 0)[0]
+    a.Assemble()
+    return (a.mat * state.vec).Evaluate().FV().NumPy().copy()
+
+
+def _interior_dofs(model: TwoFluidModel, component: int) -> np.ndarray:
+    """Dofs of a component whose test functions vanish on all boundary elements."""
+    boundary_vertices = {v for el in model.mesh.Elements(ngs.BND) for v in el.vertices}
+    interior = np.zeros(model.fes.ndof, dtype=bool)
+    dofs = model.fes.Range(component)
+    interior[dofs.start:dofs.stop] = True
+    for el in model.mesh.Elements(ngs.VOL):
+        if boundary_vertices.intersection(el.vertices):
+            interior[[dof for dof in model.fes.GetDofNrs(el) if dof >= 0]] = False
+    assert interior.any()
+    return interior
 
 
 def _boundary_trace_integral(mesh, expression) -> float:
@@ -320,3 +368,79 @@ def test_picard_rejects_nonfinite_solution() -> None:
     gfu = ngs.GridFunction(model.fes)
     gfu.vec.data = model.IC.vec
     assert not model.solve_single_step([Form()], [Form()], [None], gfu)
+
+
+@pytest.mark.parametrize('dim', [2, 3])
+@pytest.mark.parametrize('moving_phase', ['u_c', 'u_d'])
+def test_virtual_mass_vanishes_for_uniform_flow_and_discontinuous_fraction(
+        dim: int, moving_phase: str) -> None:
+    # Nothing accelerates, so the virtual mass must not act on any test function.
+    # Each phase has its own facet flux, so only one of them moves at a time.
+    model = _advection_test_model(dim)
+    fraction = ngs.GridFunction(ngs.L2(model.mesh, order=0))
+    fraction.vec.FV().NumPy()[:] = np.random.default_rng(1).uniform(0.6, 0.95, model.mesh.ne)
+    velocity = model.UIter.components[model.model_components[moving_phase]]
+    velocity.Set(ngs.CoefficientFunction((0.4, 0.3, -0.2)[:dim]))
+    model.UIter.components[3].Set(fraction)
+
+    without = _spatial_operator(model, model.UIter)
+    model.VM_switch = True
+    virtual_mass = _spatial_operator(model, model.UIter) - without
+
+    # Size of the terms that must cancel: the volume term alone.
+    vc = model.fes.TestFunction()[0]
+    ac = model.UIter.components[3]
+    volume = ngs.LinearForm(model.fes)
+    volume += 0.5 * (1 - ac) / ac * ngs.InnerProduct(
+        ngs.Grad(vc), ngs.OuterProduct(velocity, velocity)) * ngs.dx
+    volume.Assemble()
+
+    interior = _interior_dofs(model, 0)
+    scale = np.abs(volume.vec.FV().NumPy()[interior]).max()
+    assert np.abs(virtual_mass[interior]).max() < 1e-12 * scale
+
+
+def _polynomial_flow(dim: int, seed: int):
+    """Random linear velocity and, written out, its derivatives du_i/dx_j."""
+    rng = np.random.default_rng(seed)
+    value, slope = rng.uniform(-1.0, 1.0, dim), rng.uniform(-1.0, 1.0, (dim, dim))
+    x = (ngs.x, ngs.y, ngs.z)[:dim]
+    return [float(value[i]) + sum(float(slope[i, j]) * x[j] for j in range(dim))
+            for i in range(dim)], slope
+
+
+@pytest.mark.parametrize('dim', [2, 3])
+@pytest.mark.parametrize('virtual_mass', [False, True])
+def test_linearized_advection_matches_strong_form(dim: int, virtual_mass: bool) -> None:
+    # (w.grad)u must also be recovered while the velocity u differs from the
+    # Picard iterate w, as it does before convergence.
+    model = _advection_test_model(dim)
+    model.VM_switch = virtual_mass
+    fraction = 0.8 + 0.02 * ngs.x - 0.03 * ngs.y
+    model.UIter.components[3].Set(fraction)
+    state = ngs.GridFunction(model.fes)
+    acceleration = []
+    for phase in range(2):
+        w, _ = _polynomial_flow(dim, seed=10 + phase)
+        u, slope = _polynomial_flow(dim, seed=20 + phase)
+        model.UIter.components[phase].Set(ngs.CoefficientFunction(tuple(w)))
+        state.components[phase].Set(ngs.CoefficientFunction(tuple(u)))
+        acceleration.append(ngs.CoefficientFunction(tuple(
+            sum(float(slope[i, j]) * w[j] for j in range(dim)) for i in range(dim))))
+
+    relative = acceleration[1] - acceleration[0]
+    C_VM = model.C_VM[0] if virtual_mass else 0.0
+    expected = [acceleration[0] - C_VM * (1 - fraction) / fraction * relative,
+                acceleration[1] + C_VM * model.rho_c[0] / model.rho_d[0] * relative]
+
+    operator = _spatial_operator(model, state)
+    V = model.fes.TestFunction()
+    for phase in range(2):
+        strong = ngs.LinearForm(model.fes)
+        strong += ngs.InnerProduct(expected[phase], V[phase]) * ngs.dx(bonus_intorder=4)
+        strong.Assemble()
+        strong = strong.vec.FV().NumPy()
+        interior = _interior_dofs(model, phase)
+        error = np.abs(operator - strong)[interior].max()
+        # Not exact: 1/alpha_c is rational and the facet rule does not resolve VM_c.
+        assert error < 1e-4 * np.abs(strong[interior]).max()
