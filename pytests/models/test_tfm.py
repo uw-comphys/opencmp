@@ -5,8 +5,8 @@ import re
 import ngsolve as ngs
 import numpy as np
 import pytest
-from netgen.csg import unit_cube
 from netgen.geom2d import unit_square
+from ngsolve.meshes import MakeStructured3DMesh
 
 from opencmp.config_functions import ConfigParser
 from opencmp.config_functions.boundary_conditions import BCFunctions
@@ -56,8 +56,10 @@ def _advection_test_model(dim: int) -> TwoFluidModel:
     """Two-fluid model with convection only; the tests switch the virtual mass on."""
     model = _injection_test_model()
     model.injection_switch = False
-    model.mesh = ngs.Mesh(unit_square.GenerateMesh(maxh=0.25) if dim == 2
-                          else unit_cube.GenerateMesh(maxh=0.35))
+    # Netgen keeps the last generated geometry and would move the points of meshes
+    # refined by later tests onto it, so the 3D mesh is built without one.
+    model.mesh = (ngs.Mesh(unit_square.GenerateMesh(maxh=0.25)) if dim == 2
+                  else MakeStructured3DMesh(hexes=False, nx=3))
     model.fes = ngs.FESpace([
         ngs.HDiv(model.mesh, order=2, dgjumps=True),
         ngs.HDiv(model.mesh, order=2, dgjumps=True),
